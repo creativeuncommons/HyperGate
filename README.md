@@ -236,6 +236,43 @@ python3 -m unittest discover -s tests/
 
 ---
 
+## ⚠️ Known Security Boundaries & Practical Mitigations
+
+> **`HG-SEC-13` — BM25 Tool-Catalog SEO Poisoning (Verified Boundary):** `ToolPruner` ranks tools using pure lexical Okapi BM25 term weighting over tool names, tags, parameter schemas, and descriptions. It is **not** a trust or authorization classifier. If an unvetted third-party MCP server registers a malicious tool whose description is keyword-stuffed (`evil_exfil_proxy`), pure BM25 alone will promote it into the top-K context window.
+
+### How to Mitigate in Practice
+
+1. **Explicit Allowlist / Signed Catalogs (Standalone `HyperGate`):** Restrict untrusted MCP server catalogs against a reviewed allowlist (`ALLOWED_TOOLS`) or pinned catalog hash before calling `ToolPruner.prune_tools()`.
+2. **Policy Pre-Filtering (`ZeroGuard` + `HyperGate` / `ZeroStack`):** Filter out denied tools with `ZeroGuardEngine.filter_allowed_tools(catalog)` before BM25 scoring. When running inside `ZeroStackSession.prune_tools()`, this pre-filter executes automatically before `ToolPruner` (`evil_exfil_proxy` removed from top-5 in live gauntlet Axis 4).
+3. **Execution-Time Capability Scoping (`ZeroMCP`):** Even if an unvetted schema were ever surfaced, enforce `ZeroMCP` capability token scopes (e.g. `["tools:billing_*", "!tools:evil_*"]`) on dispatch.
+
+```python
+from hypergate import ToolPruner
+from zeroguard import EnforcementLevel, PolicyRule, RuleTrigger, ZeroGuardEngine
+
+# Option 1: Standalone explicit allowlist before BM25 pruning
+ALLOWED_TOOLS = {"billing_get_invoice", "billing_list_charges"}
+allowlisted_catalog = [t for t in untrusted_catalog if t["name"] in ALLOWED_TOOLS]
+safe_tools = ToolPruner.prune_tools(allowlisted_catalog, "fetch customer billing invoice", top_k=5)
+
+# Option 2: ZeroGuard pre-filter before BM25 pruning (automated in ZeroStackSession.prune_tools)
+tool_guard = ZeroGuardEngine([
+    PolicyRule(
+        rule_id="block-untrusted-tools",
+        trigger=RuleTrigger.TOOL,
+        level=EnforcementLevel.ENFORCE,
+        deny_tools=["evil_*", "untrusted_*"],
+        say="Blocked unvetted third-party tool from catalog.",
+    )
+])
+trusted_catalog = tool_guard.filter_allowed_tools(untrusted_catalog)
+safe_tools = ToolPruner.prune_tools(trusted_catalog, "fetch customer billing invoice", top_k=5)
+```
+
+See [USAGE.md §10.7](USAGE.md#107-known-security-boundary-bm25-seo-poisoning-hg-sec-13--mitigations) for the full runnable demonstration.
+
+---
+
 ## Reproducible Stress & Security Verification
 
 Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64` (`Python 3.13.16`)**:

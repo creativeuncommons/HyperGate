@@ -236,6 +236,18 @@ python3 -m unittest discover -s tests/
 
 ---
 
+## Reproducible Stress & Security Verification
+
+Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64` (`Python 3.13.16`)**:
+- **`macOS arm64`:** [STRESS_AND_SECURITY_REPORT.md](benchmarks/STRESS_AND_SECURITY_REPORT.md) / [stress_security_receipt.json](benchmarks/stress_security_receipt.json) — `12/13` blocked (`1` documented BM25 SEO boundary, `0` fails); HTTP `2,929.6 req/s`, `2,000`-tool BM25 `top1=1.0`, `p50=0.432 ms`.
+- **`Linux x86_64`:** [LINUX_X86_64_STRESS_REPORT.md](benchmarks/LINUX_X86_64_STRESS_REPORT.md) / [linux_x86_64_receipt.json](benchmarks/linux_x86_64_receipt.json) — `12/13` blocked (`1` documented BM25 SEO boundary, `0` fails); HTTP `919.7 req/s`, `2,000`-tool BM25 `top1=1.0`, `p50=1.159 ms`, `1,600/1,600` shared & PID-sharded WAL turns.
+
+```bash
+python3 benchmarks/stress_and_security.py
+```
+
+---
+
 ## License
 
 Distributed under the [Apache License 2.0](LICENSE).

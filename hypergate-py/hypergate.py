@@ -21,6 +21,7 @@ import sqlite3
 import datetime
 import urllib.request
 import urllib.error
+import urllib.parse
 import threading
 import subprocess
 import math
@@ -1351,6 +1352,12 @@ class HyperGateGatewayHandler(BaseHTTPRequestHandler):
         self._send_json(status, resp_data, headers=out_headers)
 
 
+class _HardenedThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+
 class HyperGateServer:
     """Manages the lifecycle of an embedded HyperGate gateway proxy server."""
     def __init__(self, host: str = "127.0.0.1", port: int = 8080, config_path: Optional[str] = None, auth_token: Optional[str] = None):
@@ -1367,7 +1374,7 @@ class HyperGateServer:
 
     def start(self, blocking: bool = False):
         HyperGateGatewayHandler.router = self.router
-        self._server = ThreadingHTTPServer((self.host, self.port), HyperGateGatewayHandler)
+        self._server = _HardenedThreadingHTTPServer((self.host, self.port), HyperGateGatewayHandler)
         self._server.router = self.router
         self._server.auth_token = self.auth_token
         if blocking:
@@ -1455,7 +1462,13 @@ class HyperGateClient:
             req.add_header(k, v)
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            hostname = (urllib.parse.urlparse(url).hostname or "").lower()
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if hostname in ("127.0.0.1", "localhost", "::1")
+                else urllib.request.build_opener()
+            )
+            with opener.open(req, timeout=self.timeout) as resp:
                 resp_headers = {str(k).lower(): v for k, v in resp.headers.items()}
                 self.last_response_headers = resp_headers
                 raw_data = resp.read().decode("utf-8")

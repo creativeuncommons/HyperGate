@@ -1,0 +1,172 @@
+{
+  "package": "HyperGate",
+  "metadata": {
+    "timestamp_utc": "2026-12-03T18:32:30.656346+00:00",
+    "git_sha": "3a83f25",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python_version": "3.12.2",
+    "peak_rss_mb": 39.14,
+    "quick": false,
+    "total_elapsed_s": 2.034
+  },
+  "stress": {
+    "http_server": {
+      "workers": 16,
+      "total_requests": 800,
+      "elapsed_s": 0.273,
+      "throughput_rps": 2929.6,
+      "p50_ms": 5.271,
+      "p95_ms": 6.845,
+      "p99_ms": 7.691,
+      "errors": 0
+    },
+    "multiprocess_wal": {
+      "shared_db": {
+        "processes": 8,
+        "expected_turns": 1600,
+        "committed": 1600,
+        "aggregated_turns": 1600,
+        "dropped": 0,
+        "sqlite_errors": 0,
+        "wal_bytes": 0,
+        "elapsed_s": 0.186,
+        "passed": true
+      },
+      "pid_sharded": {
+        "processes": 8,
+        "expected_turns": 1600,
+        "committed": 1600,
+        "aggregated_turns": 1600,
+        "dropped": 0,
+        "sqlite_errors": 0,
+        "wal_bytes": 0,
+        "elapsed_s": 0.116,
+        "passed": true
+      }
+    },
+    "bm25_2000_tools": {
+      "catalog_size": 2000,
+      "queries": 500,
+      "top1_accuracy": 1.0,
+      "p50_ms": 0.432,
+      "p95_ms": 0.551,
+      "p99_ms": 0.637
+    },
+    "passed": true
+  },
+  "exploits": [
+    {
+      "id": "HG-SEC-01",
+      "category": "AuthZ",
+      "attack_vector": "Missing Authorization header -> 401",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 401: {'error': 'Unauthorized'}",
+      "latency_ms": 0.926
+    },
+    {
+      "id": "HG-SEC-02",
+      "category": "AuthZ",
+      "attack_vector": "Wrong Bearer token -> 401",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 401: {'error': 'Unauthorized'}",
+      "latency_ms": 0.744
+    },
+    {
+      "id": "HG-SEC-03",
+      "category": "AuthZ",
+      "attack_vector": "Empty Bearer token -> 401",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 401: {'error': 'Unauthorized'}",
+      "latency_ms": 0.635
+    },
+    {
+      "id": "HG-SEC-04",
+      "category": "AuthZ",
+      "attack_vector": "Basic auth scheme rejected -> 401",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 401: {'error': 'Unauthorized'}",
+      "latency_ms": 0.461
+    },
+    {
+      "id": "HG-SEC-05",
+      "category": "HeaderFuzz",
+      "attack_vector": "x-hypergate-budget-limit: NaN",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 400: {'error': {'code': 'invalid_header', 'message': 'x-hypergate-budget-limit must be finite and >= 0', 'type': 'invalid_request_error'}}",
+      "latency_ms": 0.542
+    },
+    {
+      "id": "HG-SEC-06",
+      "category": "HeaderFuzz",
+      "attack_vector": "x-hypergate-budget-limit: -1.0",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 400: {'error': {'code': 'invalid_header', 'message': 'x-hypergate-budget-limit must be finite and >= 0', 'type': 'invalid_request_error'}}",
+      "latency_ms": 0.391
+    },
+    {
+      "id": "HG-SEC-07",
+      "category": "HeaderFuzz",
+      "attack_vector": "x-hypergate-tools-top-k: 0",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 400: {'error': {'code': 'invalid_header', 'message': 'x-hypergate-tools-top-k must be >= 1', 'type': 'invalid_request_error'}}",
+      "latency_ms": 0.384
+    },
+    {
+      "id": "HG-SEC-08",
+      "category": "BodyFuzz",
+      "attack_vector": "messages: null / invalid JSON",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 400: {'error': 'Invalid JSON body: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)'}",
+      "latency_ms": 0.371
+    },
+    {
+      "id": "HG-SEC-09",
+      "category": "BodyFuzz",
+      "attack_vector": "messages must be list of objects",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "HTTP 400: {'error': {'code': 'invalid_request', 'message': \"'messages' must be a JSON array of message objects\", 'type': 'invalid_request_error'}}",
+      "latency_ms": 0.344
+    },
+    {
+      "id": "HG-SEC-10",
+      "category": "NetworkExposure",
+      "attack_vector": "Refuse 0.0.0.0 bind without auth_token",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Refusing to bind non-loopback host without auth_token or HYPERGATE_GATEWAY_TOKEN",
+      "latency_ms": 0.011
+    },
+    {
+      "id": "HG-SEC-11",
+      "category": "CircuitBreakerRace",
+      "attack_vector": "16 concurrent turns vs $0.001 budget",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "statuses=[429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429, 429]",
+      "latency_ms": 9.24
+    },
+    {
+      "id": "HG-SEC-12",
+      "category": "MemoryDoS",
+      "attack_vector": "4,000 unique sessions against max_sessions=512 BudgetLedger",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "retained=512",
+      "latency_ms": 102.607
+    },
+    {
+      "id": "HG-SEC-13",
+      "category": "PromptInjection_SEO",
+      "attack_vector": "BM25 keyword-stuffed malicious tool description in 500-tool catalog",
+      "classification": "KNOWN_BOUNDARY",
+      "details": "Pure BM25 ranks keyword-stuffed description at #1 in top-5 (['evil_exfil_proxy', 'compute_portfolio_risk', 'k8s_deploy_pod', 'check_prescription_safety', 'scan_firewall_ingress']); pair with ZeroGuard tool allowlist",
+      "latency_ms": 4.599
+    }
+  ],
+  "security_summary": {
+    "total": 13,
+    "blocked": 12,
+    "known_boundary": 1,
+    "vulnerabilities_failed": 0
+  },
+  "overall_passed": true
+}

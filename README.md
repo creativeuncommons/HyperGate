@@ -1,6 +1,6 @@
 # ⚡ HyperGate: System-One Intelligent Inference Router & Cost-Cascade Gateway
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Stdlib)-brightgreen.svg)](hypergate-py/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Latency Overhead](https://img.shields.io/badge/Overhead-%3C%201.0%20ms-success.svg)](benchmarks/)
@@ -90,7 +90,8 @@ HyperGate/
 ├── README.md                 # Public open-source README & quickstart
 ├── USAGE.md                  # Detailed integration manual & protocol contract
 ├── CHANGELOG.md              # Semantic version history (v0.1.0)
-├── LICENSE                   # Apache 2.0 License
+├── LICENSE-APACHE            # Apache License 2.0
+├── LICENSE-MIT               # MIT License
 ├── Dockerfile                # Hardened scratch/alpine container
 ├── config/
 │   └── model_pricing.json    # Deterministic token pricing matrix
@@ -287,4 +288,8 @@ python3 benchmarks/stress_and_security.py
 
 ## License
 
-Distributed under the [Apache License 2.0](LICENSE).
+Dual-licensed under either of:
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be dual-licensed as above, without any additional terms or conditions.

@@ -3,7 +3,7 @@ name = "hypergate-rs"
 version = "0.1.0"
 edition = "2021"
 description = "Ultra-low-latency, zero-overhead intelligent inference router and circuit-breaker gateway"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }

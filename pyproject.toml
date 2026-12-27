@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "creativeuncommons-hypergate"
+version = "2.0.0"
+authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
+description = "Zero-dependency BM25 tool pruner, micro-dollar budget ledger, egress/retention policy gateway, and experimental AST code graph."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://creativeuncommonssoftware.com/zerostack/"
+Repository = "https://github.com/creativeuncommons/HyperGate.git"
+Issues = "https://github.com/creativeuncommons/HyperGate/issues"
+
+[tool.setuptools]
+packages = ["hypergate"]
+
+[tool.setuptools.package-dir]
+hypergate = "hypergate-py"

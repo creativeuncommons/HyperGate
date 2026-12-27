@@ -22,7 +22,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
-from zeromcp_jcs import jcs_sha256  # Fail-closed: RFC 8785 implementation required
+try:
+    from zeromcp_jcs import jcs_sha256  # Fail-closed: RFC 8785 implementation required
+except ImportError:
+    from zeromcp.zeromcp_jcs import jcs_sha256  # Fail-closed: RFC 8785 implementation required
 
 
 _INT64_MAX = (1 << 63) - 1

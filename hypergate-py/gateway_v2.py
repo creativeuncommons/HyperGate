@@ -63,24 +63,41 @@ except ImportError:
     from egress_policy import EgressError, EgressPolicy, EgressPostFirstByteError, EgressRedirectError, PinnedEgressHTTPAdapter
     from retention_policy import RetentionPolicy
 
-from zeromcp_jcs import JCSValidationError, clone_strict_json, parse_json_strict  # Fail-closed: required
+try:
+    from zeromcp_jcs import JCSValidationError, clone_strict_json, parse_json_strict  # Fail-closed: required
+except ImportError:
+    from zeromcp.zeromcp_jcs import JCSValidationError, clone_strict_json, parse_json_strict  # Fail-closed: required
 
 try:
     from zeromcp_identity import IdentityContext, TokenValidator
-except ImportError:  # pragma: no cover
-    IdentityContext = Any  # type: ignore[misc,assignment]
-    TokenValidator = None  # type: ignore[misc,assignment]
+except ImportError:
+    try:
+        from zeromcp.zeromcp_identity import IdentityContext, TokenValidator
+    except ImportError:  # pragma: no cover
+        IdentityContext = Any  # type: ignore[misc,assignment]
+        TokenValidator = None  # type: ignore[misc,assignment]
 
 from zeroleak import ZeroLeakInputLimitExceeded
-from zeroleak_v2 import (
-    StreamProtocolError,
-    StreamToolJsonError,
-    StructuredStreamUnmasker,
-    ThreeRepMasker,
-    UNICODE_VERSION_EXPECTED,
-    UnmappableProvenanceError,
-    build_shadow_segments,
-)
+try:
+    from zeroleak_v2 import (
+        StreamProtocolError,
+        StreamToolJsonError,
+        StructuredStreamUnmasker,
+        ThreeRepMasker,
+        UNICODE_VERSION_EXPECTED,
+        UnmappableProvenanceError,
+        build_shadow_segments,
+    )
+except ImportError:
+    from zeroleak.zeroleak_v2 import (
+        StreamProtocolError,
+        StreamToolJsonError,
+        StructuredStreamUnmasker,
+        ThreeRepMasker,
+        UNICODE_VERSION_EXPECTED,
+        UnmappableProvenanceError,
+        build_shadow_segments,
+    )
 
 
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB

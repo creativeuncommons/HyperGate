@@ -320,7 +320,10 @@ class SignedWebhookWorker:
 
         try:
             body_text = body.decode("utf-8")
-            from zeromcp_jcs import parse_json_strict
+            try:
+                from zeromcp_jcs import parse_json_strict
+            except ImportError:
+                from zeromcp.zeromcp_jcs import parse_json_strict
             payload = parse_json_strict(body_text)
         except Exception:
             return WebhookProcessResult(False, 400, "WEBHOOK_PAYLOAD_INVALID", "Invalid strict JSON payload", delivery_id=delivery_id)

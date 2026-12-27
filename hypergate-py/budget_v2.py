@@ -201,7 +201,10 @@ def _default_clock_ms() -> int:
 
 
 def _canon_jcs(payload: Mapping[str, Any]) -> str:
-    from zeromcp_jcs import jcs_dumps
+    try:
+        from zeromcp_jcs import jcs_dumps
+    except ImportError:
+        from zeromcp.zeromcp_jcs import jcs_dumps
     return jcs_dumps(dict(payload))
 
 

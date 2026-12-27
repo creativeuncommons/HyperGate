@@ -1,0 +1,1800 @@
+#!/usr/bin/env python3
+"""
+HyperGate v2.0 — Private Loopback/UDS Dual-Protocol Gateway
+===========================================================
+Implements ZeroStack v2.0 Gate G2 (`ADR-018` Decision 7):
+- Private backend only: canonical numeric loopback (`127.0.0.1`/`::1` via `AF_INET6`)
+  or permission-restricted Unix Domain Socket (`0o600` set BEFORE `server_activate`,
+  exclusive `flock` lock file, `(st_dev, st_ino)` bind ownership checked in `stop()`,
+  symlinked target/parent/non-root ancestors, group/world-writable parents, foreign owners,
+  and live sockets rejected).
+- Endpoint allowlist: `POST /v1/chat/completions`, `POST /v1/messages`, `GET /health`.
+  Strictly parses `raw_requestline` (single-space delimiter, never falls back to `self.path`),
+  rejects `self.headers.defects`, non-allowlisted endpoints BEFORE body reading, and
+  enforces common ASCII framing checks across ALL methods (including GET).
+- Concurrency semaphore acquired in `process_request()` BEFORE thread creation (covering
+  header parsing and slow-client stalls), released in `finally` on thread exit.
+- Strict nested allowlists for messages, roles, content blocks, `system` arrays, tool calls,
+  tool schemas, and `response_format`; exact bool `stream`; rejects server tools, remote
+  URL/file blocks, control chars in tool names, and unallowlisted `anthropic-beta` flags.
+- Fail-closed `stream: true` rejection (`501 STREAMING_NOT_IMPLEMENTED`) until Gate G3 SSE
+  transport integration wires `StructuredStreamUnmasker.process_event()` / `finalize()`.
+- Unconditional unguessable internal vault trace isolation per dispatch + guaranteed
+  `vault.purge` inside `finally` covering the full lifecycle (including early errors).
+- Comprehensive `mask_provider_request` masking system, messages, `name`, `refusal`, `stop`,
+  `stop_sequences`, `tool_result` lists, `tool_use.input`, `input_examples`, OpenAI
+  `tool_calls[].function.arguments`, inline text `document` (`data`, `title`, `context`),
+  `user`, tool descriptions, `response_format.json_schema`, and full recursive JSON Schema
+  annotations (`$defs`, `definitions`, `patternProperties`, `prefixItems`, `enum`, `const`,
+  `examples`, `default`, `title`, `description`, etc.); rejects PII in non-maskable JSON keys
+  or numeric literals; preserves Anthropic `thinking`/`redacted_thinking` decoded values
+  untouched (`ensure_ascii=False`).
+- Unambiguous `egress_policy` enforcement (exact object/rule identity, never bypassed by
+  ambiguous custom transport), post-first-byte errors strictly terminal (no failover),
+  fresh `clock_ms()` per attempt, mandatory account binding (fail-closed on `None`/blank),
+  optional per-route provider credential hook, HTTP `502` mapping for upstream/DNS errors,
+  and runtime Unicode 15.0.0 version check at startup.
+
+Zero third-party runtime dependencies: 100% Python standard library.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import socketserver
+import stat
+import threading
+import unicodedata
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+try:
+    from .egress_policy import EgressError, EgressPolicy, EgressPostFirstByteError, EgressRedirectError, PinnedEgressHTTPAdapter
+    from .retention_policy import RetentionPolicy
+except ImportError:
+    from egress_policy import EgressError, EgressPolicy, EgressPostFirstByteError, EgressRedirectError, PinnedEgressHTTPAdapter
+    from retention_policy import RetentionPolicy
+
+from zeromcp_jcs import JCSValidationError, clone_strict_json, parse_json_strict  # Fail-closed: required
+
+try:
+    from zeromcp_identity import IdentityContext, TokenValidator
+except ImportError:  # pragma: no cover
+    IdentityContext = Any  # type: ignore[misc,assignment]
+    TokenValidator = None  # type: ignore[misc,assignment]
+
+from zeroleak import ZeroLeakInputLimitExceeded
+from zeroleak_v2 import (
+    StreamProtocolError,
+    StreamToolJsonError,
+    StructuredStreamUnmasker,
+    ThreeRepMasker,
+    UNICODE_VERSION_EXPECTED,
+    UnmappableProvenanceError,
+    build_shadow_segments,
+)
+
+
+DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+DEFAULT_MAX_CONCURRENT = 64
+DEFAULT_HANDLER_TIMEOUT_S = 10.0
+
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,10}")
+_RAW_REQUESTLINE_RE = re.compile(r"^([A-Z]+) ([^ \t\r\n]+) HTTP/1\.[01]\r?\n?$")
+
+_ALLOWED_ENDPOINTS = {
+    ("POST", "/v1/chat/completions"): "openai",
+    ("POST", "/v1/messages"): "anthropic",
+    ("GET", "/health"): "health",
+}
+
+_OPENAI_ALLOWED_FIELDS = frozenset({
+    "model", "messages", "tools", "tool_choice", "parallel_tool_calls",
+    "temperature", "top_p", "n", "stream", "stream_options", "stop",
+    "max_tokens", "max_completion_tokens", "presence_penalty",
+    "frequency_penalty", "logit_bias", "seed", "response_format",
+    "reasoning_effort", "user", "store",
+})
+_OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+_OPENAI_MSG_KEYS = frozenset({"role", "content", "name", "tool_calls", "tool_call_id", "refusal"})
+_OPENAI_BLOCK_KEYS = frozenset({"type", "text"})
+_OPENAI_TOOL_CALL_KEYS = frozenset({"id", "type", "function"})
+_OPENAI_FN_KEYS = frozenset({"name", "arguments"})
+
+_ANTHROPIC_ALLOWED_FIELDS = frozenset({
+    "model", "messages", "system", "max_tokens", "tools", "tool_choice",
+    "temperature", "top_p", "top_k", "stop_sequences", "stream", "thinking",
+})
+_ANTHROPIC_ROLES = frozenset({"user", "assistant"})
+_ANTHROPIC_MSG_KEYS = frozenset({"role", "content"})
+_ANTHROPIC_SERVER_FIELDS = frozenset({"mcp_servers", "container"})
+_ANTHROPIC_TEXT_BLOCK_KEYS = frozenset({"type", "text", "cache_control"})
+_ANTHROPIC_THINKING_KEYS = frozenset({"type", "thinking", "signature"})
+_ANTHROPIC_REDACTED_THINKING_KEYS = frozenset({"type", "data"})
+_ANTHROPIC_TOOL_USE_KEYS = frozenset({"type", "id", "name", "input", "cache_control"})
+_ANTHROPIC_TOOL_RESULT_KEYS = frozenset({"type", "tool_use_id", "content", "is_error", "cache_control"})
+_ANTHROPIC_DOCUMENT_KEYS = frozenset({"type", "source", "title", "context", "cache_control"})
+_ANTHROPIC_DOC_SOURCE_KEYS = frozenset({"type", "media_type", "data"})
+_ANTHROPIC_SYSTEM_BLOCK_KEYS = frozenset({"type", "text", "cache_control"})
+
+_ALLOWED_OUTBOUND_HEADERS = frozenset({
+    "content-type", "accept", "anthropic-version", "anthropic-beta", "x-request-id", "traceparent",
+})
+_FORBIDDEN_INBOUND_HEADERS = frozenset({"cookie", "proxy-authorization", "proxy-connection"})
+_ALLOWED_RESPONSE_HEADER_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-")
+_ALLOWED_RESPONSE_HEADERS = frozenset({"x-request-id", "request-id", "retry-after"})
+
+_ALLOWED_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+_OPENAI_TOOL_KEYS = frozenset({"type", "function"})
+_OPENAI_TOOL_DEF_FN_KEYS = frozenset({"name", "description", "parameters", "strict"})
+_OPENAI_TC_FN_KEYS = frozenset({"name"})
+_OPENAI_RF_SCHEMA_KEYS = frozenset({"name", "description", "schema", "strict"})
+_OPENAI_STREAM_OPT_KEYS = frozenset({"include_usage"})
+_ANTHROPIC_TOOL_KEYS = frozenset({"name", "type", "description", "input_schema", "input_examples", "cache_control"})
+_ANTHROPIC_CACHE_CTRL_KEYS = frozenset({"type", "ttl"})
+_ANTHROPIC_THINKING_OPT_KEYS = frozenset({"type", "budget_tokens"})
+
+_EGRESS_502_CODES = frozenset({
+    "EGRESS_DNS_ERROR", "EGRESS_INCOMPLETE_RESPONSE", "EGRESS_RESPONSE_TOO_LARGE", "EGRESS_POST_FIRST_BYTE",
+})
+
+
+def _has_cc(s: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in s)
+
+
+class GatewayValidationError(ValueError):
+    """Raised when an inbound gateway request violates endpoint, field, header, or tool allowlists."""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _detach_dict(payload: Any) -> Dict[str, Any]:
+    if type(payload) is not dict:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Request body must be a JSON object")
+    try:
+        return clone_strict_json(payload)
+    except (JCSValidationError, TypeError, ValueError) as exc:
+        raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid request JSON structure: {exc}") from exc
+
+
+def sanitize_inbound_headers(
+    headers: Mapping[str, str],
+    *,
+    protocol: str,
+    allowed_anthropic_betas: FrozenSet[str] = frozenset(),
+) -> Tuple[Dict[str, str], List[str]]:
+    """Allowlists safe outbound headers and returns `(safe_headers, accepted_beta_tokens)`."""
+    out: Dict[str, str] = {}
+    accepted_betas: List[str] = []
+    for k, v in headers.items():
+        if type(k) is not str or type(v) is not str or _has_cc(k) or _has_cc(v):
+            raise GatewayValidationError(400, "HEADER_DENIED", "Invalid header name or value")
+        kl = k.lower()
+        if kl in _FORBIDDEN_INBOUND_HEADERS:
+            continue
+        if kl not in _ALLOWED_OUTBOUND_HEADERS:
+            continue
+        if kl == "anthropic-beta":
+            if protocol != "anthropic":
+                raise GatewayValidationError(403, "HEADER_DENIED", "anthropic-beta permitted only on Anthropic route")
+            tokens = [t.strip() for t in v.split(",")]
+            if not tokens or any(not t for t in tokens):
+                raise GatewayValidationError(400, "HEADER_DENIED", "Malformed anthropic-beta header")
+            disallowed = [t for t in tokens if t not in allowed_anthropic_betas]
+            if disallowed:
+                raise GatewayValidationError(
+                    403, "SERVER_TOOL_DENIED", f"Unallowlisted anthropic-beta feature(s): {disallowed}"
+                )
+            accepted_betas.extend(tokens)
+        out[kl] = v
+    return out, accepted_betas
+
+
+def _validate_anthropic_tool_choice(tc: Any) -> None:
+    if type(tc) is not dict:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool_choice must be an object")
+    ttype = tc.get("type")
+    if ttype in ("auto", "any", "none"):
+        extra = set(tc.keys()) - {"type", "disable_parallel_tool_use"}
+        if extra:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Unexpected tool_choice keys: {sorted(extra)}")
+    elif ttype == "tool":
+        extra = set(tc.keys()) - {"type", "name", "disable_parallel_tool_use"}
+        if extra:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Unexpected tool_choice keys: {sorted(extra)}")
+        name = tc.get("name")
+        if type(name) is not str or not name.strip() or _has_cc(name):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool_choice 'name' must be non-blank")
+    else:
+        raise GatewayValidationError(403, "SERVER_TOOL_DENIED", f"Disallowed Anthropic tool_choice type: {ttype!r}")
+    if "disable_parallel_tool_use" in tc and type(tc["disable_parallel_tool_use"]) is not bool:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "disable_parallel_tool_use must be a real bool")
+
+
+def _is_real_number(v: Any) -> bool:
+    return type(v) is int or type(v) is float
+
+
+def _validate_cache_control(cc: Any) -> None:
+    if cc is None:
+        return
+    if type(cc) is not dict or set(cc.keys()) - _ANTHROPIC_CACHE_CTRL_KEYS:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed cache_control object")
+    if cc.get("type") != "ephemeral":
+        raise GatewayValidationError(400, "REQUEST_INVALID", "cache_control.type must be 'ephemeral'")
+    if "ttl" in cc and type(cc["ttl"]) is not str:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "cache_control.ttl must be a str")
+
+
+def _validate_openai_response_format(rf: Any) -> None:
+    if rf is None:
+        return
+    if type(rf) is not dict:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "response_format must be an object")
+    rtype = rf.get("type")
+    if rtype in ("text", "json_object"):
+        if set(rf.keys()) != {"type"}:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Unexpected keys in response_format {rtype!r}")
+    elif rtype == "json_schema":
+        if set(rf.keys()) != {"type", "json_schema"}:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "response_format json_schema requires exact keys")
+        js = rf.get("json_schema")
+        if type(js) is not dict or set(js.keys()) - _OPENAI_RF_SCHEMA_KEYS:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed response_format.json_schema")
+        name = js.get("name")
+        if type(name) is not str or not name.strip() or _has_cc(name):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "response_format.json_schema.name invalid")
+        if "description" in js and type(js["description"]) is not str:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "response_format.json_schema.description must be str")
+        if "schema" in js and type(js["schema"]) is not dict:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "response_format.json_schema.schema must be object")
+        if "strict" in js and type(js["strict"]) is not bool:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "response_format.json_schema.strict must be bool")
+    else:
+        raise GatewayValidationError(400, "REQUEST_INVALID", f"Unsupported response_format type: {rtype!r}")
+
+
+def _validate_openai_messages_strict(messages: List[Any]) -> None:
+    for msg in messages:
+        if type(msg) is not dict:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI message entry must be an object")
+        extra = set(msg.keys()) - _OPENAI_MSG_KEYS
+        if extra:
+            if "function_call" in extra:
+                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Legacy OpenAI function_call is disallowed")
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Unexpected OpenAI message key(s): {sorted(extra)}")
+        role = msg.get("role")
+        if type(role) is not str or role not in _OPENAI_ROLES:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid OpenAI message role: {role!r}")
+        for sf in ("name", "refusal", "tool_call_id"):
+            if sf in msg and msg[sf] is not None and type(msg[sf]) is not str:
+                raise GatewayValidationError(400, "REQUEST_INVALID", f"OpenAI message '{sf}' must be a str")
+        if "content" in msg and msg["content"] is not None:
+            content = msg["content"]
+            if type(content) is str:
+                pass
+            elif type(content) is list:
+                for blk in content:
+                    if type(blk) is not dict:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI content block must be an object")
+                    btype = blk.get("type")
+                    if btype == "image_url" or "image_url" in blk:
+                        raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Remote image_url fetching is disallowed")
+                    if btype == "file" or "file_id" in blk:
+                        raise GatewayValidationError(403, "REQUEST_FIELD_DENIED", "Stored file references are disallowed")
+                    if btype != "text":
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"Unsupported OpenAI content block: {btype!r}")
+                    b_extra = set(blk.keys()) - _OPENAI_BLOCK_KEYS
+                    if b_extra or type(blk.get("text")) is not str:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI text block")
+            else:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI message content must be str, list, or null")
+        if "tool_calls" in msg and msg["tool_calls"] is not None:
+            tcs = msg["tool_calls"]
+            if type(tcs) is not list:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI message tool_calls must be a list")
+            for tc in tcs:
+                if type(tc) is not dict or set(tc.keys()) - _OPENAI_TOOL_CALL_KEYS:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI tool_call entry")
+                if tc.get("type") != "function":
+                    raise GatewayValidationError(403, "SERVER_TOOL_DENIED", f"Disallowed OpenAI tool_call type: {tc.get('type')!r}")
+                fn = tc.get("function")
+                if type(fn) is not dict or set(fn.keys()) - _OPENAI_FN_KEYS:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI tool_call.function")
+                if type(fn.get("name")) is not str or not fn["name"].strip() or _has_cc(fn["name"]):
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool_call function.name invalid")
+                if "arguments" not in fn or type(fn["arguments"]) is not str or not fn["arguments"].strip():
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool_call function.arguments must be non-empty JSON object str")
+                try:
+                    _parsed_args = parse_json_strict(fn["arguments"])
+                except (JCSValidationError, ValueError, TypeError) as exc:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid tool_call arguments JSON: {exc}") from exc
+                if type(_parsed_args) is not dict:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool_call function.arguments must decode to JSON object")
+
+
+def _validate_anthropic_system_strict(system: Any) -> None:
+    if type(system) is str:
+        return
+    if type(system) is not list:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'system' must be a str or list")
+    for blk in system:
+        if type(blk) is not dict:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic system block must be an object")
+        if blk.get("type") != "text" or type(blk.get("text")) is not str:
+            raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Only text blocks permitted in Anthropic system")
+        if set(blk.keys()) - _ANTHROPIC_SYSTEM_BLOCK_KEYS:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in Anthropic system block")
+
+
+def _validate_anthropic_messages_strict(messages: List[Any]) -> None:
+    for msg in messages:
+        if type(msg) is not dict or set(msg.keys()) - _ANTHROPIC_MSG_KEYS:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic message entry")
+        role = msg.get("role")
+        if type(role) is not str or role not in _ANTHROPIC_ROLES:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid Anthropic message role: {role!r}")
+        content = msg.get("content")
+        if type(content) is str:
+            continue
+        if type(content) is not list:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic message content must be str or list")
+        for blk in content:
+            if type(blk) is not dict:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic content block must be an object")
+            btype = blk.get("type")
+            if btype == "text":
+                if set(blk.keys()) - _ANTHROPIC_TEXT_BLOCK_KEYS or type(blk.get("text")) is not str:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic text block")
+            elif btype == "thinking":
+                if set(blk.keys()) - _ANTHROPIC_THINKING_KEYS or type(blk.get("thinking")) is not str:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic thinking block")
+                if "signature" in blk and type(blk["signature"]) is not str:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic thinking signature must be str")
+            elif btype == "redacted_thinking":
+                if set(blk.keys()) - _ANTHROPIC_REDACTED_THINKING_KEYS or type(blk.get("data")) is not str:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic redacted_thinking block")
+            elif btype == "tool_use":
+                if set(blk.keys()) - _ANTHROPIC_TOOL_USE_KEYS:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in Anthropic tool_use block")
+                if type(blk.get("id")) is not str or not blk["id"].strip() or _has_cc(blk["id"]) or type(blk.get("name")) is not str or not blk["name"].strip() or _has_cc(blk["name"]):
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic tool_use id/name")
+                if "cache_control" in blk:
+                    _validate_cache_control(blk["cache_control"])
+                if type(blk.get("input")) is not dict:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool_use 'input' must be an object")
+            elif btype == "tool_result":
+                if set(blk.keys()) - _ANTHROPIC_TOOL_RESULT_KEYS or type(blk.get("tool_use_id")) is not str:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic tool_result block")
+                rc = blk.get("content")
+                if rc is None or type(rc) is str:
+                    pass
+                elif type(rc) is list:
+                    for sub in rc:
+                        if type(sub) is not dict or sub.get("type") != "text" or type(sub.get("text")) is not str:
+                            raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Only text blocks permitted inside tool_result")
+                        if set(sub.keys()) - _ANTHROPIC_TEXT_BLOCK_KEYS:
+                            raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in tool_result text block")
+                else:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool_result content must be str, list, or null")
+            elif btype == "document":
+                if set(blk.keys()) - _ANTHROPIC_DOCUMENT_KEYS:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in Anthropic document block")
+                src = blk.get("source")
+                if (
+                    type(src) is not dict
+                    or set(src.keys()) - _ANTHROPIC_DOC_SOURCE_KEYS
+                    or src.get("type") != "text"
+                    or type(src.get("data")) is not str
+                ):
+                    raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Only inline text document sources permitted")
+                for mf in ("title", "context"):
+                    if mf in blk and blk[mf] is not None and type(blk[mf]) is not str:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"Anthropic document '{mf}' must be str")
+            else:
+                raise GatewayValidationError(400, "REQUEST_INVALID", f"Unsupported Anthropic content block: {btype!r}")
+
+
+def validate_openai_chat_request(
+    payload: Dict[str, Any],
+    *,
+    headers: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Validates OpenAI `POST /v1/chat/completions` and unconditionally injects `"store": false`."""
+    body = _detach_dict(payload)
+    unknown = sorted(set(body.keys()) - _OPENAI_ALLOWED_FIELDS)
+    if unknown:
+        raise GatewayValidationError(403, "REQUEST_FIELD_DENIED", f"Disallowed OpenAI request field(s): {unknown}")
+    if "model" not in body or type(body["model"]) is not str or not body["model"].strip() or _has_cc(body["model"]):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI request requires non-blank string 'model'")
+    if "messages" not in body or type(body["messages"]) is not list or not body["messages"]:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI request requires non-empty 'messages' list")
+    if "stream" in body and type(body["stream"]) is not bool:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'stream' must be a real bool")
+    if "store" in body:
+        if type(body["store"]) is not bool:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'store' must be a real bool")
+        if body["store"] is True:
+            raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "OpenAI store=true is strictly forbidden")
+    body["store"] = False
+
+    _validate_openai_messages_strict(body["messages"])
+
+    # Validate scalar/nested types of allowlisted top-level OpenAI fields
+    if "seed" in body and body["seed"] is not None and type(body["seed"]) is not int:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'seed' must be an exact int")
+    if "user" in body and body["user"] is not None and type(body["user"]) is not str:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'user' must be a str")
+    if "parallel_tool_calls" in body and type(body["parallel_tool_calls"]) is not bool:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'parallel_tool_calls' must be a bool")
+    if "stop" in body and body["stop"] is not None:
+        if type(body["stop"]) is str:
+            pass
+        elif type(body["stop"]) is list and all(type(s) is str for s in body["stop"]):
+            pass
+        else:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'stop' must be str or list of str")
+    for nf in ("temperature", "top_p", "presence_penalty", "frequency_penalty"):
+        if nf in body and body[nf] is not None and not _is_real_number(body[nf]):
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"OpenAI '{nf}' must be a number")
+    for inf in ("n", "max_tokens", "max_completion_tokens"):
+        if inf in body and body[inf] is not None and type(body[inf]) is not int:
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"OpenAI '{inf}' must be an exact int")
+    if "stream_options" in body and body["stream_options"] is not None:
+        so = body["stream_options"]
+        if type(so) is not dict or set(so.keys()) - _OPENAI_STREAM_OPT_KEYS:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI stream_options")
+        if "include_usage" in so and type(so["include_usage"]) is not bool:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "stream_options.include_usage must be a bool")
+    if "logit_bias" in body and body["logit_bias"] is not None:
+        lb = body["logit_bias"]
+        if type(lb) is not dict or not all(type(k) is str and _is_real_number(v) for k, v in lb.items()):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI logit_bias")
+    if "reasoning_effort" in body and body["reasoning_effort"] is not None and body["reasoning_effort"] not in ("low", "medium", "high", "minimal"):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Invalid OpenAI reasoning_effort")
+    if "response_format" in body:
+        _validate_openai_response_format(body["response_format"])
+
+    requested_features: List[str] = ["chat_completions"]
+    if body.get("stream") is True:
+        requested_features.append("streaming")
+
+    if "tools" in body and body["tools"] is not None:
+        tools = body["tools"]
+        if type(tools) is not list:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'tools' must be a list")
+        for tool in tools:
+            if type(tool) is not dict:
+                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "OpenAI tool entry must be an object")
+            if set(tool.keys()) - _OPENAI_TOOL_KEYS:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in OpenAI tool entry")
+            if tool.get("type") != "function":
+                raise GatewayValidationError(
+                    403, "SERVER_TOOL_DENIED", f"Disallowed OpenAI provider/server-side tool type: {tool.get('type')!r}"
+                )
+            fn = tool.get("function")
+            if type(fn) is not dict or set(fn.keys()) - _OPENAI_TOOL_DEF_FN_KEYS:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI tool.function definition")
+            if type(fn.get("name")) is not str or not fn["name"].strip() or _has_cc(fn["name"]):
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI function tool requires valid function.name")
+            if "description" in fn and type(fn["description"]) is not str:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool.function.description must be str")
+            if "parameters" in fn and type(fn["parameters"]) is not dict:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool.function.parameters must be object")
+            if "strict" in fn and type(fn["strict"]) is not bool:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI tool.function.strict must be bool")
+        requested_features.append("tools")
+
+    if "tool_choice" in body and body["tool_choice"] is not None:
+        tc = body["tool_choice"]
+        if type(tc) is str:
+            if tc not in ("none", "auto", "required"):
+                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", f"Disallowed tool_choice: {tc!r}")
+        elif type(tc) is dict:
+            if set(tc.keys()) != {"type", "function"} or tc.get("type") != "function":
+                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Only function tool_choice is permitted")
+            tcf = tc.get("function")
+            if (
+                type(tcf) is not dict
+                or set(tcf.keys()) != _OPENAI_TC_FN_KEYS
+                or type(tcf.get("name")) is not str
+                or not tcf["name"].strip()
+                or _has_cc(tcf["name"])
+            ):
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed OpenAI tool_choice.function")
+        else:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Invalid tool_choice type")
+
+    if headers is not None:
+        sanitize_inbound_headers(headers, protocol="openai")
+    return body, requested_features
+
+
+def validate_anthropic_messages_request(
+    payload: Dict[str, Any],
+    *,
+    headers: Optional[Mapping[str, str]] = None,
+    allowed_anthropic_betas: FrozenSet[str] = frozenset(),
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Validates Anthropic `POST /v1/messages` against strict nested field/tool/content/beta allowlists."""
+    body = _detach_dict(payload)
+    server_hits = sorted(set(body.keys()) & _ANTHROPIC_SERVER_FIELDS)
+    if server_hits:
+        raise GatewayValidationError(403, "SERVER_TOOL_DENIED", f"Disallowed Anthropic server field(s): {server_hits}")
+    unknown = sorted(set(body.keys()) - _ANTHROPIC_ALLOWED_FIELDS)
+    if unknown:
+        raise GatewayValidationError(403, "REQUEST_FIELD_DENIED", f"Disallowed Anthropic request field(s): {unknown}")
+    if "model" not in body or type(body["model"]) is not str or not body["model"].strip() or _has_cc(body["model"]):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic request requires non-blank string 'model'")
+    if "messages" not in body or type(body["messages"]) is not list or not body["messages"]:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic request requires non-empty 'messages' list")
+    if "stream" in body and type(body["stream"]) is not bool:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'stream' must be a real bool")
+    if "max_tokens" in body and (type(body["max_tokens"]) is not int or body["max_tokens"] < 1):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'max_tokens' must be a positive exact int")
+
+    if "system" in body and body["system"] is not None:
+        _validate_anthropic_system_strict(body["system"])
+    _validate_anthropic_messages_strict(body["messages"])
+
+    if "stop_sequences" in body and body["stop_sequences"] is not None:
+        if type(body["stop_sequences"]) is not list or not all(type(s) is str for s in body["stop_sequences"]):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'stop_sequences' must be list of str")
+    for nf in ("temperature", "top_p"):
+        if nf in body and body[nf] is not None and not _is_real_number(body[nf]):
+            raise GatewayValidationError(400, "REQUEST_INVALID", f"Anthropic '{nf}' must be a number")
+    if "top_k" in body and body["top_k"] is not None and type(body["top_k"]) is not int:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'top_k' must be an exact int")
+    if "thinking" in body and body["thinking"] is not None:
+        th = body["thinking"]
+        if type(th) is not dict or set(th.keys()) - _ANTHROPIC_THINKING_OPT_KEYS:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed Anthropic thinking config")
+        if th.get("type") not in ("enabled", "disabled"):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic thinking.type must be 'enabled' or 'disabled'")
+        if "budget_tokens" in th and (type(th["budget_tokens"]) is not int or th["budget_tokens"] < 0):
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic thinking.budget_tokens must be non-negative int")
+
+    requested_features: List[str] = ["messages"]
+    if body.get("stream") is True:
+        requested_features.append("streaming")
+    if "thinking" in body and body["thinking"] is not None:
+        requested_features.append("thinking")
+
+    if "tools" in body and body["tools"] is not None:
+        tools = body["tools"]
+        if type(tools) is not list:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic 'tools' must be a list")
+        for tool in tools:
+            if type(tool) is not dict:
+                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Anthropic tool entry must be an object")
+            if set(tool.keys()) - _ANTHROPIC_TOOL_KEYS:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in Anthropic tool definition")
+            ttype = tool.get("type")
+            if ttype is not None and ttype != "custom":
+                raise GatewayValidationError(
+                    403, "SERVER_TOOL_DENIED", f"Disallowed Anthropic provider/server-side tool type: {ttype!r}"
+                )
+            if type(tool.get("name")) is not str or not tool["name"].strip() or _has_cc(tool["name"]):
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool requires valid name")
+            if "description" in tool and type(tool["description"]) is not str:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool.description must be str")
+            if "input_schema" in tool and type(tool["input_schema"]) is not dict:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool.input_schema must be object")
+            if "input_examples" in tool and type(tool["input_examples"]) is not list:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool.input_examples must be list")
+            if "cache_control" in tool:
+                _validate_cache_control(tool["cache_control"])
+        requested_features.append("tools")
+
+    if "tool_choice" in body and body["tool_choice"] is not None:
+        _validate_anthropic_tool_choice(body["tool_choice"])
+
+    if headers is not None:
+        _hdrs, betas = sanitize_inbound_headers(
+            headers, protocol="anthropic", allowed_anthropic_betas=allowed_anthropic_betas
+        )
+        for b in betas:
+            requested_features.append(f"beta:{b}")
+    return body, requested_features
+
+
+def _check_non_maskable_pii(text: str, masker: ThreeRepMasker) -> None:
+    if masker.engine.scan_entities(text):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "PII detected in non-maskable JSON key, identifier, or numeric literal")
+    try:
+        shadow = build_shadow_segments(text).detection_shadow
+    except (UnmappableProvenanceError, ZeroLeakInputLimitExceeded):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Unmappable non-maskable identifier or key")
+    if shadow != text and masker.engine.scan_entities(shadow):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "PII detected in NFKC/Cf shadow of non-maskable key or identifier")
+
+
+def _mask_json_strings_iterative(val: Any, mask_str: Callable[[str], str], masker: ThreeRepMasker) -> Any:
+    t = type(val)
+    if t is str:
+        return mask_str(val)
+    if val is None or t is bool:
+        return val
+    if t is int or t is float:
+        _check_non_maskable_pii(str(val), masker)
+        return val
+    if t is list:
+        return [_mask_json_strings_iterative(item, mask_str, masker) for item in val]
+    if t is dict:
+        out: Dict[str, Any] = {}
+        for k, v in val.items():
+            if type(k) is str:
+                _check_non_maskable_pii(k, masker)
+            out[k] = _mask_json_strings_iterative(v, mask_str, masker)
+        return out
+    return val
+
+
+_SCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies")
+_SCHEMA_SINGLE_KEYWORDS = (
+    "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+    "additionalItems", "contentSchema", "contains", "propertyNames", "not", "if", "then", "else",
+)
+_SCHEMA_LIST_KEYWORDS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SCHEMA_STRUCTURAL_KEYS = frozenset({"pattern", "$ref", "required", "format", "type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "uniqueItems"})
+
+
+def _scan_structural_value(v: Any, masker: ThreeRepMasker) -> None:
+    t = type(v)
+    if t is str:
+        _check_non_maskable_pii(v, masker)
+    elif t is int or t is float:
+        _check_non_maskable_pii(str(v), masker)
+    elif t is list:
+        for x in v:
+            _scan_structural_value(x, masker)
+
+
+def _mask_schema_annotations(schema: Any, mask_str: Callable[[str], str], masker: ThreeRepMasker) -> Any:
+    """Fail-closed recursive JSON Schema masker checking ALL keys (incl. map keys) via NFKC/Cf shadow."""
+    t = type(schema)
+    if t is dict:
+        out: Dict[str, Any] = {}
+        for k, v in schema.items():
+            if type(k) is str:
+                _check_non_maskable_pii(k, masker)
+            if k in ("description", "title", "$comment") and type(v) is str:
+                out[k] = mask_str(v)
+            elif k in ("default", "const", "example"):
+                out[k] = _mask_json_strings_iterative(v, mask_str, masker)
+            elif k in ("examples", "enum") and type(v) is list:
+                out[k] = _mask_json_strings_iterative(v, mask_str, masker)
+            elif k == "items":
+                if type(v) is dict:
+                    out[k] = _mask_schema_annotations(v, mask_str, masker)
+                elif type(v) is list:
+                    out[k] = [_mask_schema_annotations(sub, mask_str, masker) for sub in v]
+                else:
+                    _scan_structural_value(v, masker)
+                    out[k] = v
+            elif k in _SCHEMA_MAP_KEYWORDS and type(v) is dict:
+                new_m: Dict[str, Any] = {}
+                for pk, pv in v.items():
+                    if type(pk) is str:
+                        _check_non_maskable_pii(pk, masker)
+                    if type(pv) is dict:
+                        new_m[pk] = _mask_schema_annotations(pv, mask_str, masker)
+                    else:
+                        new_m[pk] = _mask_json_strings_iterative(pv, mask_str, masker)
+                out[k] = new_m
+            elif k in _SCHEMA_SINGLE_KEYWORDS and type(v) is dict:
+                out[k] = _mask_schema_annotations(v, mask_str, masker)
+            elif k in _SCHEMA_LIST_KEYWORDS and type(v) is list:
+                out[k] = [_mask_schema_annotations(sub, mask_str, masker) for sub in v]
+            elif k in _SCHEMA_STRUCTURAL_KEYS:
+                _scan_structural_value(v, masker)
+                out[k] = v
+            else:
+                # Fail-closed fallback: mask any unknown annotation string/container instead of copying verbatim
+                out[k] = _mask_json_strings_iterative(v, mask_str, masker)
+        return out
+    if t is list:
+        return [_mask_schema_annotations(item, mask_str, masker) for item in schema]
+    return schema
+
+
+def mask_provider_request(
+    body: Dict[str, Any],
+    protocol: str,
+    masker: Optional[ThreeRepMasker],
+    trace_id: str,
+) -> Dict[str, Any]:
+    """Masks ALL PII-bearing fields (`escape_all_tokens=True`) while keeping Anthropic thinking values untouched."""
+    if masker is None:
+        return body
+    out = _detach_dict(body)
+
+    def _mask_str(s: str) -> str:
+        try:
+            return masker.mask(s, trace_id, escape_all_tokens=True).redacted_transport
+        except ZeroLeakInputLimitExceeded as exc:
+            raise GatewayValidationError(413, "REQUEST_TOO_LARGE", str(exc)) from exc
+        except UnmappableProvenanceError as exc:
+            raise GatewayValidationError(400, "MASKING_FAILED", str(exc)) from exc
+
+    if protocol == "openai":
+        if type(out.get("user")) is str:
+            out["user"] = _mask_str(out["user"])
+        if type(out.get("stop")) is str:
+            out["stop"] = _mask_str(out["stop"])
+        elif type(out.get("stop")) is list:
+            out["stop"] = [_mask_str(s) if type(s) is str else s for s in out["stop"]]
+        if type(out.get("response_format")) is dict:
+            nrf = dict(out["response_format"])
+            if type(nrf.get("json_schema")) is dict:
+                njs = dict(nrf["json_schema"])
+                if type(njs.get("description")) is str:
+                    njs["description"] = _mask_str(njs["description"])
+                if type(njs.get("schema")) is dict:
+                    njs["schema"] = _mask_schema_annotations(njs["schema"], _mask_str, masker)
+                nrf["json_schema"] = njs
+            out["response_format"] = nrf
+        if type(out.get("tools")) is list:
+            new_tools = []
+            for tool in out["tools"]:
+                if type(tool) is dict and type(tool.get("function")) is dict:
+                    nt = dict(tool)
+                    nfn = dict(tool["function"])
+                    if type(nfn.get("description")) is str:
+                        nfn["description"] = _mask_str(nfn["description"])
+                    if type(nfn.get("parameters")) is dict:
+                        nfn["parameters"] = _mask_schema_annotations(nfn["parameters"], _mask_str, masker)
+                    nt["function"] = nfn
+                    new_tools.append(nt)
+                else:
+                    new_tools.append(tool)
+            out["tools"] = new_tools
+
+    if protocol == "anthropic":
+        if type(out.get("stop_sequences")) is list:
+            out["stop_sequences"] = [_mask_str(s) if type(s) is str else s for s in out["stop_sequences"]]
+        if type(out.get("system")) is str:
+            out["system"] = _mask_str(out["system"])
+        elif type(out.get("system")) is list:
+            new_sys = []
+            for blk in out["system"]:
+                if type(blk) is dict and blk.get("type") == "text" and type(blk.get("text")) is str:
+                    nb = dict(blk)
+                    nb["text"] = _mask_str(blk["text"])
+                    new_sys.append(nb)
+                else:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Unsupported Anthropic system block")
+            out["system"] = new_sys
+        if type(out.get("tools")) is list:
+            new_tools = []
+            for tool in out["tools"]:
+                if type(tool) is dict:
+                    nt = dict(tool)
+                    if type(nt.get("description")) is str:
+                        nt["description"] = _mask_str(nt["description"])
+                    if type(nt.get("input_schema")) is dict:
+                        nt["input_schema"] = _mask_schema_annotations(nt["input_schema"], _mask_str, masker)
+                    if type(nt.get("input_examples")) is list:
+                        nt["input_examples"] = _mask_json_strings_iterative(nt["input_examples"], _mask_str, masker)
+                    new_tools.append(nt)
+                else:
+                    new_tools.append(tool)
+            out["tools"] = new_tools
+
+    new_msgs = []
+    for msg in out.get("messages", []):
+        if type(msg) is not dict:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "Message entry must be an object")
+        nm = dict(msg)
+        if protocol == "openai":
+            if type(msg.get("name")) is str:
+                nm["name"] = _mask_str(msg["name"])
+            if type(msg.get("refusal")) is str:
+                nm["refusal"] = _mask_str(msg["refusal"])
+            if type(msg.get("tool_calls")) is list:
+                new_tcs = []
+                for tc in msg["tool_calls"]:
+                    if type(tc) is dict and type(tc.get("function")) is dict:
+                        ntc = dict(tc)
+                        nfn = dict(tc["function"])
+                        args = nfn.get("arguments")
+                        if type(args) is str and args.strip():
+                            try:
+                                parsed_args = parse_json_strict(args)
+                            except (JCSValidationError, ValueError, TypeError) as exc:
+                                raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid tool_call arguments JSON: {exc}") from exc
+                            masked_args = _mask_json_strings_iterative(parsed_args, _mask_str, masker)
+                            nfn["arguments"] = json.dumps(masked_args, ensure_ascii=False, separators=(",", ":"))
+                        ntc["function"] = nfn
+                        new_tcs.append(ntc)
+                    else:
+                        new_tcs.append(tc)
+                nm["tool_calls"] = new_tcs
+
+        content = msg.get("content")
+        if type(content) is str:
+            nm["content"] = _mask_str(content)
+        elif type(content) is list:
+            new_blocks = []
+            for blk in content:
+                if type(blk) is not dict:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Content block must be an object")
+                btype = blk.get("type")
+                if protocol == "anthropic" and btype in ("thinking", "redacted_thinking"):
+                    new_blocks.append(dict(blk))
+                elif btype == "text" and type(blk.get("text")) is str:
+                    nb = dict(blk)
+                    nb["text"] = _mask_str(blk["text"])
+                    new_blocks.append(nb)
+                elif protocol == "anthropic" and btype == "tool_use":
+                    nb = dict(blk)
+                    if type(blk.get("input")) is dict:
+                        nb["input"] = _mask_json_strings_iterative(blk["input"], _mask_str, masker)
+                    else:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", "Anthropic tool_use 'input' must be an object")
+                    new_blocks.append(nb)
+                elif protocol == "anthropic" and btype == "tool_result":
+                    nb = dict(blk)
+                    rc = blk.get("content")
+                    if type(rc) is str:
+                        nb["content"] = _mask_str(rc)
+                    elif type(rc) is list:
+                        new_sub = []
+                        for sub in rc:
+                            if type(sub) is dict and sub.get("type") == "text" and type(sub.get("text")) is str:
+                                ns = dict(sub)
+                                ns["text"] = _mask_str(sub["text"])
+                                new_sub.append(ns)
+                            else:
+                                raise GatewayValidationError(403, "SERVER_TOOL_DENIED", "Unsupported block inside tool_result")
+                        nb["content"] = new_sub
+                    new_blocks.append(nb)
+                elif protocol == "anthropic" and btype == "document":
+                    nb = dict(blk)
+                    for mf in ("title", "context"):
+                        if type(blk.get(mf)) is str:
+                            nb[mf] = _mask_str(blk[mf])
+                    src = blk.get("source")
+                    if type(src) is dict and src.get("type") == "text" and type(src.get("data")) is str:
+                        ns = dict(src)
+                        ns["data"] = _mask_str(src["data"])
+                        nb["source"] = ns
+                    new_blocks.append(nb)
+                else:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", f"Unsupported content block type: {btype!r}")
+            nm["content"] = new_blocks
+        new_msgs.append(nm)
+    out["messages"] = new_msgs
+    return out
+
+
+@dataclass(frozen=True)
+class UpstreamAttemptResult:
+    """Result from a single upstream attempt (distinguishes pre-first-byte failure for failover)."""
+
+    status: int = 200
+    headers: Dict[str, str] = field(default_factory=dict)
+    body: Optional[Dict[str, Any]] = None
+    first_byte_received: bool = True
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class GatewayResponse:
+    status: int
+    body: Dict[str, Any]
+    headers: Dict[str, str] = field(default_factory=dict)
+    route_used: Optional[str] = None
+    attempts: int = 0
+    outbound_bodies: Tuple[Dict[str, Any], ...] = ()
+
+
+def _filter_response_headers(headers: Mapping[str, str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for k, v in headers.items():
+        if type(k) is not str or type(v) is not str or _has_cc(k) or _has_cc(v):
+            continue
+        kl = k.lower()
+        if kl in _ALLOWED_RESPONSE_HEADERS or kl.startswith(_ALLOWED_RESPONSE_HEADER_PREFIXES):
+            out[kl] = v
+    return out
+
+
+class GatewayV2Dispatcher:
+    """Authoritative Gate G2 dispatcher enforcing auth, RetentionPolicy, EgressPolicy, ZeroLeak, budget, and failover."""
+
+    def __init__(
+        self,
+        *,
+        retention_policy: RetentionPolicy,
+        egress_policy: Optional[EgressPolicy] = None,
+        egress_adapter: Optional[PinnedEgressHTTPAdapter] = None,
+        route_selector: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+        route_account_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        route_url_resolver: Optional[Callable[[str], str]] = None,
+        route_auth_headers_resolver: Optional[Callable[[str], Dict[str, str]]] = None,
+        upstream_transport: Optional[Callable[[str, str, Dict[str, Any], Dict[str, str]], UpstreamAttemptResult]] = None,
+        stream_transport: Optional[Callable[[str, str, Dict[str, Any], Dict[str, str]], Any]] = None,
+        token_validator: Optional[TokenValidator] = None,
+        masker: Optional[ThreeRepMasker] = None,
+        disclosure_authorizer: Optional[Callable[[str, str, str], bool]] = None,
+        identity_disclosure_authorizer: Optional[Callable[[Optional[IdentityContext], str, str, str], bool]] = None,
+        reserve_attempt_fn: Optional[Callable[[int, str, Optional[IdentityContext]], bool]] = None,
+        clock_ms: Optional[Callable[[], int]] = None,
+        allowed_anthropic_betas: FrozenSet[str] = frozenset(),
+        require_auth: bool = True,
+        allow_unbudgeted: bool = False,
+        allow_unmasked: bool = False,
+        allow_self_account_binding: bool = False,
+        transport_enforces_egress: bool = False,
+        strict_unicode_version: bool = True,
+    ):
+        for flag in (require_auth, allow_unbudgeted, allow_unmasked, allow_self_account_binding, transport_enforces_egress, strict_unicode_version):
+            if type(flag) is not bool:
+                raise ValueError("Boolean flags must be exact bools")
+        if strict_unicode_version and unicodedata.unidata_version != UNICODE_VERSION_EXPECTED:
+            raise RuntimeError(
+                f"Runtime Unicode version {unicodedata.unidata_version!r} != expected {UNICODE_VERSION_EXPECTED!r}"
+            )
+        if upstream_transport is not None and not transport_enforces_egress:
+            raise ValueError("Custom upstream_transport must declare transport_enforces_egress=True")
+        if stream_transport is not None and not transport_enforces_egress:
+            raise ValueError("Custom stream_transport must declare transport_enforces_egress=True")
+        if egress_policy is not None and egress_adapter is not None and egress_adapter.policy is not egress_policy:
+            raise ValueError("egress_adapter.policy must be the exact same object as egress_policy")
+        self.retention_policy = retention_policy
+        self.egress_policy = egress_policy
+        self.egress_adapter = egress_adapter
+        self.route_selector = route_selector
+        self.route_account_resolver = route_account_resolver
+        self.route_url_resolver = route_url_resolver
+        self.route_auth_headers_resolver = route_auth_headers_resolver
+        self.upstream_transport = upstream_transport
+        self.stream_transport = stream_transport
+        self.token_validator = token_validator
+        self.masker = masker
+        self.disclosure_authorizer = disclosure_authorizer
+        self.identity_disclosure_authorizer = identity_disclosure_authorizer
+        self.reserve_attempt_fn = reserve_attempt_fn
+        self.clock_ms = clock_ms
+        self.allowed_anthropic_betas = frozenset(allowed_anthropic_betas)
+        self.require_auth = require_auth
+        self.allow_unbudgeted = allow_unbudgeted
+        self.allow_unmasked = allow_unmasked
+        self.allow_self_account_binding = allow_self_account_binding
+
+    def _err(self, status: int, code: str, message: str, *, attempts: int = 0) -> GatewayResponse:
+        return GatewayResponse(status=status, body={"error": {"code": code, "message": message}}, attempts=attempts)
+
+    def _read_clock_ms(self) -> Optional[int]:
+        if self.clock_ms is None:
+            return None
+        val = self.clock_ms()
+        return val if type(val) is int and val >= 0 else None
+
+    def _resolve_route_account(self, route_id: str, att_account: str) -> Optional[str]:
+        if self.route_account_resolver is not None:
+            acct = self.route_account_resolver(route_id)
+            if type(acct) is not str or not acct.strip() or _has_cc(acct):
+                return None
+            return acct
+        if self.allow_self_account_binding:
+            return att_account
+        return None
+
+    def authenticate_headers(
+        self, headers: Mapping[str, str]
+    ) -> Tuple[Optional[IdentityContext], Optional[GatewayResponse]]:
+        if not self.require_auth:
+            return None, None
+        if self.token_validator is None:
+            return None, self._err(401, "INVALID_SIGNATURE", "Authentication required but no TokenValidator configured")
+        auth_hdr = ""
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                auth_hdr = v
+                break
+        if not auth_hdr.startswith("Bearer "):
+            return None, self._err(401, "MISSING_CLAIM", "Missing Bearer Authorization header")
+        token = auth_hdr[7:].strip()
+        now_ms_auth = self._read_clock_ms()
+        now_s = (now_ms_auth // 1000) if now_ms_auth is not None else None
+        outcome = self.token_validator.validate(token, now_seconds=now_s)
+        if not outcome.allowed:
+            return None, self._err(401, outcome.error_code or "INVALID_SIGNATURE", outcome.reason)
+        return outcome.identity, None
+
+    def _build_disclosure_authorizer(
+        self, identity: Optional[IdentityContext]
+    ) -> Optional[Callable[[str, str, str], bool]]:
+        if self.identity_disclosure_authorizer is not None:
+            id_auth = self.identity_disclosure_authorizer
+
+            def _bound(tid: str, tok: str, fkind: str) -> bool:
+                try:
+                    return id_auth(identity, tid, tok, fkind) is True
+                except Exception:
+                    return False
+
+            return _bound
+        return self.disclosure_authorizer
+
+    def _invoke_egress_adapter(
+        self, route_id: str, attempt_body: Dict[str, Any], safe_headers: Dict[str, str]
+    ) -> UpstreamAttemptResult:
+        if self.egress_adapter is None or self.route_url_resolver is None:
+            return UpstreamAttemptResult(
+                status=503, first_byte_received=False, error="No egress_adapter/route_url_resolver configured"
+            )
+        url = self.route_url_resolver(route_id)
+        hdrs = dict(safe_headers)
+        hdrs["content-type"] = "application/json"
+        if self.route_auth_headers_resolver is not None:
+            resolved_auth = self.route_auth_headers_resolver(route_id)
+            if type(resolved_auth) is not dict:
+                return UpstreamAttemptResult(status=503, first_byte_received=False, error="Invalid auth headers map")
+            for ak, av in resolved_auth.items():
+                if type(ak) is not str or type(av) is not str or _has_cc(ak) or _has_cc(av):
+                    return UpstreamAttemptResult(status=503, first_byte_received=False, error="Malformed provider credential header")
+                akl = ak.lower()
+                if akl not in _ALLOWED_AUTH_HEADERS:
+                    return UpstreamAttemptResult(status=503, first_byte_received=False, error=f"Disallowed credential header: {ak!r}")
+                hdrs[akl] = av
+        raw_req = json.dumps(attempt_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        try:
+            resp = self.egress_adapter.request("POST", url, headers=hdrs, body=raw_req)
+        except EgressPostFirstByteError as exc:
+            return UpstreamAttemptResult(status=502, first_byte_received=True, error=str(exc))
+        except (EgressRedirectError, EgressError):
+            raise
+        except OSError as exc:
+            # Adapter only raises raw OSError strictly prior to getresponse() returning
+            return UpstreamAttemptResult(status=502, first_byte_received=False, error=str(exc))
+        try:
+            parsed = parse_json_strict(resp.body.decode("utf-8"))
+        except Exception as exc:
+            return UpstreamAttemptResult(status=502, first_byte_received=True, error=f"Invalid upstream JSON: {exc}")
+        if type(parsed) is not dict:
+            return UpstreamAttemptResult(status=502, first_byte_received=True, error="Upstream JSON must be an object")
+        return UpstreamAttemptResult(
+            status=resp.status,
+            headers=resp.headers,
+            body=parsed,
+            first_byte_received=True,
+            error=None if 200 <= resp.status < 300 else f"Upstream returned HTTP {resp.status}",
+        )
+
+    def dispatch(
+        self,
+        method: str,
+        raw_path: str,
+        payload: Optional[Dict[str, Any]],
+        headers: Optional[Mapping[str, str]] = None,
+        *,
+        trace_id: Optional[str] = None,
+        purge_vault_on_exit: bool = True,
+        _preauthenticated_identity: Optional[IdentityContext] = None,
+        _already_authenticated: bool = False,
+    ) -> GatewayResponse:
+        if purge_vault_on_exit is not True:
+            return self._err(400, "REQUEST_INVALID", "purge_vault_on_exit cannot be disabled")
+        if self.egress_policy is not None and self.egress_adapter is not None and self.egress_adapter.policy is not self.egress_policy:
+            return self._err(403, "EGRESS_POLICY_CHANGED", "Adapter policy diverged from dispatcher egress_policy")
+        # Always isolate internal vault namespace per dispatch (never reuse caller-controlled IDs)
+        _correlation_id = trace_id
+        vault_trace_id = f"gw-{secrets.token_hex(16)}"
+
+        try:
+            if type(method) is not str or type(raw_path) is not str or _has_cc(method) or _has_cc(raw_path):
+                return self._err(400, "REQUEST_INVALID", "Invalid method or path")
+            if "?" in raw_path or "#" in raw_path or ".." in raw_path or "//" in raw_path:
+                return self._err(403, "ENDPOINT_DENIED", "Disallowed query string or path syntax")
+            protocol = _ALLOWED_ENDPOINTS.get((method.upper(), raw_path))
+            if protocol is None:
+                return self._err(403, "ENDPOINT_DENIED", f"Endpoint {method.upper()} {raw_path} is not allowlisted")
+            if protocol == "health":
+                return GatewayResponse(status=200, body={"status": "healthy", "gateway_version": "2.0-g2"})
+
+            req_headers = dict(headers or {})
+            if _already_authenticated:
+                identity: Optional[IdentityContext] = _preauthenticated_identity
+            else:
+                identity, auth_err = self.authenticate_headers(req_headers)
+                if auth_err is not None:
+                    return auth_err
+
+            if payload is None:
+                return self._err(400, "REQUEST_INVALID", "Missing JSON request body")
+            try:
+                safe_headers, _betas = sanitize_inbound_headers(
+                    req_headers, protocol=protocol, allowed_anthropic_betas=self.allowed_anthropic_betas
+                )
+                if protocol == "openai":
+                    validated_body, features = validate_openai_chat_request(payload, headers=req_headers)
+                else:
+                    validated_body, features = validate_anthropic_messages_request(
+                        payload, headers=req_headers, allowed_anthropic_betas=self.allowed_anthropic_betas
+                    )
+            except GatewayValidationError as exc:
+                return self._err(exc.status, exc.code, exc.message)
+
+            if validated_body.get("stream") is True:
+                if self.stream_transport is None:
+                    return self._err(
+                        501,
+                        "STREAMING_NOT_IMPLEMENTED",
+                        "Streaming SSE transport is not yet enabled on GatewayV2Dispatcher (use StructuredStreamUnmasker directly)",
+                    )
+                active_egress_s = self.egress_adapter.policy if self.egress_adapter is not None else self.egress_policy
+                if active_egress_s is not None and not active_egress_s.rules:
+                    return self._err(403, "EGRESS_DEFAULT_DENY", "Configured EgressPolicy denies all outbound targets")
+                if self.masker is None and not self.allow_unmasked:
+                    return self._err(503, "MASKER_REQUIRED", "ThreeRepMasker is required unless allow_unmasked=True")
+                if self.reserve_attempt_fn is None and not self.allow_unbudgeted:
+                    return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn is required unless allow_unbudgeted=True")
+                now_ms_s = self._read_clock_ms()
+                if now_ms_s is None:
+                    return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms is required")
+                if self.route_selector is None:
+                    return self._err(403, "RETENTION_POLICY_DENIED", "No route_selector configured")
+                s_route = self.route_selector(protocol, validated_body)
+                s_att = self.retention_policy.get(s_route)
+                if s_att is None or s_att.protocol != protocol:
+                    return self._err(403, "RETENTION_POLICY_DENIED", f"Unknown or mismatched route {s_route!r}")
+                s_acct = self._resolve_route_account(s_route, s_att.account_or_project)
+                if s_acct is None:
+                    return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
+                s_ret = self.retention_policy.evaluate(
+                    s_route, requested_features=features, now_ms=now_ms_s,
+                    account_or_project=s_acct, model=validated_body["model"],
+                )
+                if not s_ret.allowed:
+                    return self._err(403, s_ret.error_code or "RETENTION_POLICY_DENIED", s_ret.reason)
+                if self.reserve_attempt_fn is not None:
+                    try:
+                        ok_s_budget = self.reserve_attempt_fn(0, s_route, identity) is True
+                    except Exception:
+                        ok_s_budget = False
+                    if not ok_s_budget:
+                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for streaming route {s_route!r}", attempts=0)
+                try:
+                    s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
+                except GatewayValidationError as exc:
+                    return self._err(exc.status, exc.code, exc.message)
+                s_masked["model"] = s_att.model
+                if protocol == "openai":
+                    s_masked["store"] = False
+                s_unmasker = (
+                    StructuredStreamUnmasker(
+                        self.masker.engine,
+                        vault_trace_id,
+                        protocol,
+                        disclosure_authorizer=self._build_disclosure_authorizer(identity),
+                    )
+                    if self.masker is not None
+                    else None
+                )
+                out_events: List[Dict[str, Any]] = []
+                stream_bytes = 0
+                max_stream_events = 10_000
+                max_stream_bytes = 4 * 1024 * 1024
+                stream_iter = None
+                try:
+                    stream_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
+                    for raw_ev in stream_iter:
+                        if s_unmasker is not None:
+                            emitted = s_unmasker.process_event(raw_ev)
+                        else:
+                            emitted = [raw_ev]
+                        for ev_item in emitted:
+                            if len(out_events) >= max_stream_events:
+                                return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream event count cap exceeded", attempts=1)
+                            stream_bytes += len(json.dumps(ev_item, separators=(",", ":")).encode("utf-8"))
+                            if stream_bytes > max_stream_bytes:
+                                return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream byte cap exceeded", attempts=1)
+                            out_events.append(ev_item)
+                    if s_unmasker is not None:
+                        s_unmasker.finalize()
+                except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded):
+                    return self._err(502, "STREAM_VALIDATION_FAILED", "Upstream stream validation failed", attempts=1)
+                except Exception:
+                    return self._err(502, "UPSTREAM_ERROR", "Upstream streaming request failed", attempts=1)
+                finally:
+                    close_fn = getattr(stream_iter, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                return GatewayResponse(
+                    status=200,
+                    body={"events": out_events, "stream": True},
+                    headers={"content-type": "text/event-stream"},
+                    route_used=s_route,
+                    attempts=1,
+                    outbound_bodies=(s_masked,),
+                )
+
+            active_egress = self.egress_adapter.policy if self.egress_adapter is not None else self.egress_policy
+            if active_egress is not None and not active_egress.rules:
+                return self._err(403, "EGRESS_DEFAULT_DENY", "Configured EgressPolicy denies all outbound targets")
+
+            if self.masker is None and not self.allow_unmasked:
+                return self._err(503, "MASKER_REQUIRED", "ThreeRepMasker is required unless allow_unmasked=True")
+            if self.reserve_attempt_fn is None and not self.allow_unbudgeted:
+                return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn is required unless allow_unbudgeted=True")
+
+            now_ms = self._read_clock_ms()
+            if now_ms is None:
+                return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms is required")
+
+            if self.route_selector is None:
+                return self._err(403, "RETENTION_POLICY_DENIED", "No route_selector configured")
+            primary_route = self.route_selector(protocol, validated_body)
+            primary_att = self.retention_policy.get(primary_route)
+            if primary_att is None:
+                return self._err(403, "RETENTION_POLICY_DENIED", f"Unknown route {primary_route!r}")
+            if primary_att.protocol != protocol:
+                return self._err(403, "RETENTION_POLICY_DENIED", "Route protocol mismatch")
+
+            primary_acct = self._resolve_route_account(primary_route, primary_att.account_or_project)
+            if primary_acct is None:
+                return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
+
+            primary_ret = self.retention_policy.evaluate(
+                primary_route,
+                requested_features=features,
+                now_ms=now_ms,
+                account_or_project=primary_acct,
+                model=validated_body["model"],
+            )
+            if not primary_ret.allowed:
+                return self._err(403, primary_ret.error_code or "RETENTION_POLICY_DENIED", primary_ret.reason)
+
+            use_adapter = self.upstream_transport is None and self.egress_adapter is not None and self.route_url_resolver is not None
+            if self.upstream_transport is None and not use_adapter:
+                return self._err(503, "UPSTREAM_UNAVAILABLE", "No upstream_transport configured")
+
+            try:
+                masked_body = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
+            except GatewayValidationError as exc:
+                return self._err(exc.status, exc.code, exc.message)
+            if protocol == "openai":
+                masked_body["store"] = False
+
+            route_chain = [primary_route] + list(primary_ret.authorized_fallbacks)
+            outbound_recorded: List[Dict[str, Any]] = []
+            attempts = 0
+            last_error = "Upstream request failed"
+            bound_authorizer = self._build_disclosure_authorizer(identity)
+
+            for route_id in route_chain:
+                att = self.retention_policy.get(route_id)
+                if att is None or att.protocol != protocol:
+                    continue
+                attempt_now_ms = self._read_clock_ms()
+                if attempt_now_ms is None:
+                    return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms unavailable", attempts=attempts)
+                attempt_acct = self._resolve_route_account(route_id, att.account_or_project)
+                if attempt_acct is None:
+                    last_error = "Route credential account binding unavailable"
+                    continue
+                rdec = self.retention_policy.evaluate(
+                    route_id,
+                    requested_features=features,
+                    now_ms=attempt_now_ms,
+                    account_or_project=attempt_acct,
+                    model=validated_body["model"],
+                )
+                if not rdec.allowed:
+                    last_error = rdec.reason
+                    continue
+                if self.reserve_attempt_fn is not None:
+                    try:
+                        ok_budget = self.reserve_attempt_fn(attempts, route_id, identity) is True
+                    except Exception:
+                        ok_budget = False
+                    if not ok_budget:
+                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for route {route_id!r}", attempts=attempts)
+
+                attempt_body = _detach_dict(masked_body)
+                attempt_body["model"] = att.model
+                if protocol == "openai":
+                    attempt_body["store"] = False
+                outbound_recorded.append(attempt_body)
+                attempts += 1
+
+                try:
+                    if use_adapter:
+                        up_res = self._invoke_egress_adapter(route_id, attempt_body, safe_headers)
+                    else:
+                        up_res = self.upstream_transport(route_id, protocol, attempt_body, safe_headers)  # type: ignore[misc]
+                except (EgressRedirectError, EgressError) as exc:
+                    status_code = 502 if exc.code in _EGRESS_502_CODES else 403
+                    return self._err(status_code, exc.code, exc.message, attempts=attempts)
+                except Exception as exc:
+                    return self._err(502, "UPSTREAM_ERROR", str(exc), attempts=attempts)
+
+                if up_res.error is None and 200 <= up_res.status < 300:
+                    resp_body = up_res.body or {}
+                    if self.masker is not None:
+                        unmasker = StructuredStreamUnmasker(
+                            self.masker.engine,
+                            vault_trace_id,
+                            protocol,
+                            disclosure_authorizer=bound_authorizer,
+                        )
+                        try:
+                            resp_body = unmasker.unmask_non_streaming_response(resp_body)
+                        except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded) as exc:
+                            return self._err(502, "STREAM_VALIDATION_FAILED", str(exc), attempts=attempts)
+                    resp_hdrs = _filter_response_headers(up_res.headers)
+                    if type(_correlation_id) is str and _correlation_id.strip() and not _has_cc(_correlation_id):
+                        resp_hdrs.setdefault("x-request-id", _correlation_id)
+                    return GatewayResponse(
+                        status=up_res.status,
+                        body=resp_body,
+                        headers=resp_hdrs,
+                        route_used=route_id,
+                        attempts=attempts,
+                        outbound_bodies=tuple(outbound_recorded),
+                    )
+
+                last_error = up_res.error or f"Upstream returned HTTP {up_res.status}"
+                if up_res.first_byte_received:
+                    return self._err(
+                        up_res.status if up_res.status >= 400 else 502,
+                        "UPSTREAM_ERROR",
+                        last_error,
+                        attempts=attempts,
+                    )
+
+            return self._err(502, "UPSTREAM_EXHAUSTED", last_error, attempts=attempts)
+        finally:
+            if self.masker is not None:
+                # Unconditional ephemeral vault session purge
+                self.masker.engine.vault.purge(vault_trace_id)
+
+
+def _canonical_loopback_ip(host: str) -> Optional[str]:
+    if type(host) is not str or not host:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if addr.is_loopback and addr.compressed in ("127.0.0.1", "::1"):
+        return addr.compressed
+    return None
+
+
+def _check_uds_dirs_safe(abs_path: str) -> str:
+    cur = os.sep
+    parts = [p for p in abs_path.split(os.sep) if p]
+    parent_components = parts[:-1]
+    for idx, part in enumerate(parent_components):
+        cur = os.path.join(cur, part)
+        st = os.lstat(cur)
+        is_immediate_parent = idx == len(parent_components) - 1
+        if stat.S_ISLNK(st.st_mode):
+            if is_immediate_parent or st.st_uid != 0:
+                raise ValueError(f"Refusing symlinked parent directory in UDS path: {cur!r}")
+            target_st = os.stat(cur)
+            if not stat.S_ISDIR(target_st.st_mode) or target_st.st_uid != 0 or (target_st.st_mode & 0o002):
+                raise ValueError(f"Refusing unsafe symlinked ancestor directory in UDS path: {cur!r}")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"UDS parent component is not a directory: {cur!r}")
+        elif not is_immediate_parent:
+            if st.st_uid not in (os.getuid(), 0):
+                raise ValueError(f"Refusing foreign-owned ancestor directory in UDS path: {cur!r}")
+            if (st.st_mode & 0o022) and not (st.st_mode & 0o1000):
+                raise ValueError(f"Refusing group/world-writable non-sticky ancestor directory in UDS path: {cur!r}")
+    parent = os.path.dirname(abs_path)
+    pst = os.lstat(parent)
+    if pst.st_mode & 0o022:
+        raise ValueError(f"Refusing group/world-writable UDS parent directory: {parent!r}")
+    if pst.st_uid not in (os.getuid(), 0):
+        raise ValueError(f"UDS parent directory must be owned by current user or root: {parent!r}")
+    return abs_path
+
+
+def _acquire_uds_lock_and_prepare(uds_path: str) -> Tuple[str, int]:
+    if type(uds_path) is not str or not uds_path or _has_cc(uds_path):
+        raise ValueError("uds_path must be a non-empty control-free str")
+    if ".." in uds_path.split(os.sep):
+        raise ValueError("uds_path must not contain '..' traversal segments")
+    abs_path = _check_uds_dirs_safe(os.path.abspath(uds_path))
+
+    lock_path = abs_path + ".lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lst = os.fstat(lock_fd)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_uid != os.getuid() or stat.S_IMODE(lst.st_mode) != 0o600:
+            raise ValueError(f"Unsafe UDS lock file metadata: {lock_path!r}")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"Another gateway instance holds the UDS lock for {abs_path!r}") from exc
+
+        if os.path.lexists(abs_path):
+            st = os.lstat(abs_path)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError("Refusing to bind Unix Domain Socket over a symlink")
+            if not stat.S_ISSOCK(st.st_mode):
+                raise ValueError(f"Refusing to unlink non-socket path: {abs_path!r}")
+            if st.st_uid != os.getuid():
+                raise ValueError(f"Refusing to unlink socket owned by another user: {abs_path!r}")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.2)
+            try:
+                probe.connect(abs_path)
+                raise ValueError(f"Refusing to unlink live Unix Domain Socket: {abs_path!r}")
+            except OSError as pexc:
+                if pexc.errno != errno.ECONNREFUSED:
+                    raise ValueError(f"Ambiguous probe result on existing UDS {abs_path!r}: {pexc}") from pexc
+            finally:
+                probe.close()
+            os.unlink(abs_path)
+        return abs_path, lock_fd
+    except Exception:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        raise
+
+
+class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "HyperGate/2.0-g2"
+    timeout = DEFAULT_HANDLER_TIMEOUT_S
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        pass
+
+    def _send(self, status: int, body: Dict[str, Any], headers: Optional[Mapping[str, str]] = None) -> None:
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        if headers:
+            for k, v in _filter_response_headers(headers).items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _raw_target(self) -> Optional[str]:
+        raw_line = getattr(self, "raw_requestline", None)
+        if isinstance(raw_line, (bytes, bytearray)):
+            text = raw_line.decode("iso-8859-1")
+        elif type(self.requestline) is str:
+            text = self.requestline
+        else:
+            return None
+        m = _RAW_REQUESTLINE_RE.fullmatch(text)
+        if not m:
+            return None
+        return m.group(2)
+
+    def _handle(self, method: str) -> None:
+        import time as _t_deadline
+        _deadline = _t_deadline.monotonic() + float(getattr(self.server, "request_deadline_s", DEFAULT_HANDLER_TIMEOUT_S))
+        def _deadline_exceeded() -> bool:
+            return _t_deadline.monotonic() >= _deadline
+        try:
+            dispatcher: GatewayV2Dispatcher = self.server.dispatcher  # type: ignore[attr-defined]
+            max_body: int = self.server.max_body_bytes  # type: ignore[attr-defined]
+            if _deadline_exceeded():
+                self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
+                return
+            raw_target = self._raw_target()
+            if raw_target is None or "?" in raw_target or "#" in raw_target or ".." in raw_target or "//" in raw_target:
+                self._send(403, {"error": {"code": "ENDPOINT_DENIED", "message": "Disallowed request target syntax"}})
+                return
+            if getattr(self.headers, "defects", None):
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Malformed HTTP headers"}})
+                return
+
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Transfer-Encoding forbidden"}})
+                return
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1:
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Duplicate Content-Length forbidden"}})
+                return
+
+            # Reject non-allowlisted endpoints BEFORE any body reading or parsing
+            if (method.upper(), raw_target) not in _ALLOWED_ENDPOINTS:
+                self._send(403, {"error": {"code": "ENDPOINT_DENIED", "message": f"Endpoint {method.upper()} {raw_target} is not allowlisted"}})
+                return
+
+            if method == "GET":
+                if cl_values:
+                    raw_cl = cl_values[0].strip(" \t")
+                    if not raw_cl.isascii() or not _CONTENT_LENGTH_RE.fullmatch(raw_cl) or int(raw_cl) != 0:
+                        self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "GET must not carry a request body"}})
+                        return
+                res = dispatcher.dispatch("GET", raw_target, None, dict(self.headers.items()), purge_vault_on_exit=True)
+                self._send(res.status, res.body, res.headers)
+                return
+
+            if len(cl_values) != 1:
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Exactly one Content-Length required"}})
+                return
+            raw_cl = cl_values[0].strip(" \t")
+            if not raw_cl.isascii() or not _CONTENT_LENGTH_RE.fullmatch(raw_cl):
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Invalid Content-Length"}})
+                return
+            content_len = int(raw_cl)
+            if content_len <= 0:
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Empty request body"}})
+                return
+            req_headers = dict(self.headers.items())
+            if content_len > max_body:
+                self._send(413, {"error": {"code": "REQUEST_TOO_LARGE", "message": f"Body exceeds {max_body} bytes"}})
+                return
+
+            # Authenticate BEFORE reading untrusted request bodies
+            preauth_id = None
+            preauth_done = False
+            if dispatcher.require_auth:
+                preauth_id, auth_err = dispatcher.authenticate_headers(req_headers)
+                if auth_err is not None:
+                    self._send(auth_err.status, auth_err.body, auth_err.headers)
+                    return
+                preauth_done = True
+
+            raw_body = self.rfile.read(content_len)
+            if _deadline_exceeded():
+                self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
+                return
+            if len(raw_body) != content_len:
+                self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Truncated request body"}})
+                return
+            try:
+                body_text = raw_body.decode("utf-8")
+                parsed = parse_json_strict(body_text)
+            except Exception as exc:
+                self._send(400, {"error": {"code": "REQUEST_INVALID", "message": f"Invalid strict JSON: {exc}"}})
+                return
+            if type(parsed) is not dict:
+                self._send(400, {"error": {"code": "REQUEST_INVALID", "message": "Request body must be a JSON object"}})
+                return
+
+            res = dispatcher.dispatch(
+                method,
+                raw_target,
+                parsed,
+                req_headers,
+                purge_vault_on_exit=True,
+                _preauthenticated_identity=preauth_id,
+                _already_authenticated=preauth_done,
+            )
+            self._send(res.status, res.body, res.headers)
+        except Exception:
+            try:
+                self._send(500, {"error": {"code": "INTERNAL_ERROR", "message": "Internal gateway error"}})
+            except Exception:
+                pass
+
+    def do_GET(self) -> None:
+        self._handle("GET")
+
+    def do_POST(self) -> None:
+        self._handle("POST")
+
+
+class _BoundedThreadingMixin(socketserver.ThreadingMixIn):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        sem: threading.BoundedSemaphore = self.concurrency_sem  # type: ignore[attr-defined]
+        if not sem.acquire(blocking=False):
+            busy_body = b'{"error":{"code":"SERVER_BUSY","message":"Concurrency limit"}}'
+            busy_resp = (
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(busy_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + busy_body
+            )
+            try:
+                request.sendall(busy_resp)
+            except Exception:
+                pass
+            self.shutdown_request(request)
+            return
+        t = threading.Thread(target=self._bounded_thread, args=(request, client_address), daemon=True)
+        try:
+            t.start()
+        except Exception:
+            sem.release()
+            self.shutdown_request(request)
+
+    def _bounded_thread(self, request: Any, client_address: Any) -> None:
+        sem: threading.BoundedSemaphore = self.concurrency_sem  # type: ignore[attr-defined]
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            sem.release()
+
+
+class _UnixThreadingHTTPServer(_BoundedThreadingMixin, socketserver.UnixStreamServer):
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        self.RequestHandlerClass(request, ("uds", 0), self)
+
+
+class _LoopbackIPv4ThreadingHTTPServer(_BoundedThreadingMixin, ThreadingHTTPServer):
+    pass
+
+
+class _LoopbackIPv6ThreadingHTTPServer(_BoundedThreadingMixin, ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+class PrivateGatewayV2Server:
+    """Private backend HTTP server bound strictly to canonical numeric loopback (`127.0.0.1`/`::1`) OR `0o600` UDS."""
+
+    def __init__(
+        self,
+        dispatcher: GatewayV2Dispatcher,
+        *,
+        host: Optional[str] = "127.0.0.1",
+        port: int = 0,
+        uds_path: Optional[str] = None,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+        request_deadline_s: float = DEFAULT_HANDLER_TIMEOUT_S,
+    ):
+        if type(max_body_bytes) is not int or max_body_bytes < 1:
+            raise ValueError("max_body_bytes must be a positive exact int")
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            raise ValueError("max_concurrent must be a positive exact int")
+        if request_deadline_s <= 0:
+            raise ValueError("request_deadline_s must be > 0")
+        self.request_deadline_s = float(request_deadline_s)
+        self._bound_uds_id: Optional[Tuple[int, int]] = None
+        self._uds_lock_fd: Optional[int] = None
+        if uds_path is not None:
+            if type(uds_path) is not str or not uds_path or _has_cc(uds_path):
+                raise ValueError("uds_path must be a non-empty control-free str")
+            if ".." in uds_path.split(os.sep):
+                raise ValueError("uds_path must not contain '..' traversal segments")
+            if os.path.islink(uds_path):
+                raise ValueError("Refusing to bind Unix Domain Socket over a symlink")
+            parent = os.path.dirname(os.path.abspath(uds_path))
+            pst = os.lstat(parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or (pst.st_mode & 0o022):
+                raise ValueError(f"Unsafe UDS parent directory: {parent!r}")
+            self.uds_path: Optional[str] = os.path.abspath(uds_path)
+            self.host: Optional[str] = None
+            self.port = 0
+        else:
+            canon = _canonical_loopback_ip(host or "")
+            if canon is None:
+                raise ValueError(
+                    f"Refusing non-loopback bind host {host!r}; use numeric '127.0.0.1', '::1', or uds_path"
+                )
+            self.uds_path = None
+            self.host = canon
+            self.port = int(port)
+        self.dispatcher = dispatcher
+        self.max_body_bytes = max_body_bytes
+        self.max_concurrent = max_concurrent
+        self._server: Any = None
+        self._thread: Optional[threading.Thread] = None
+        self._serving_started: bool = False
+
+    def start(self) -> None:
+        if self.uds_path is not None:
+            prepared, lock_fd = _acquire_uds_lock_and_prepare(self.uds_path)
+            self._uds_lock_fd = lock_fd
+            srv = None
+            try:
+                srv = _UnixThreadingHTTPServer(prepared, _GatewayV2HTTPHandler, bind_and_activate=False)
+                srv.server_bind()
+                # Capture socket identity immediately after bind (BEFORE chmod) so rollback owns it
+                st_b = os.lstat(prepared)
+                if not stat.S_ISSOCK(st_b.st_mode):
+                    raise OSError("Bound path is not a Unix domain socket")
+                self._bound_uds_id = (st_b.st_dev, st_b.st_ino)
+                os.chmod(prepared, 0o600)
+                st = os.lstat(prepared)
+                if (st.st_dev, st.st_ino) != self._bound_uds_id or stat.S_IMODE(st.st_mode) != 0o600:
+                    raise OSError("Failed to enforce 0o600 permissions on bound UDS")
+                srv.server_activate()
+                srv.dispatcher = self.dispatcher
+                srv.max_body_bytes = self.max_body_bytes
+                srv.request_deadline_s = self.request_deadline_s
+                srv.concurrency_sem = threading.BoundedSemaphore(self.max_concurrent)
+                self._server = srv
+                t = threading.Thread(target=self._serve_loop, args=(srv,), daemon=True)
+                self._thread = t
+                t.start()
+            except Exception:
+                self.stop()
+                raise
+            return
+        elif self.host == "::1":
+            srv = _LoopbackIPv6ThreadingHTTPServer((self.host, self.port), _GatewayV2HTTPHandler)
+            self.port = srv.server_address[1]
+        else:
+            srv = _LoopbackIPv4ThreadingHTTPServer((self.host, self.port), _GatewayV2HTTPHandler)
+            self.port = srv.server_address[1]
+        srv.dispatcher = self.dispatcher
+        srv.max_body_bytes = self.max_body_bytes
+        srv.request_deadline_s = self.request_deadline_s
+        srv.concurrency_sem = threading.BoundedSemaphore(self.max_concurrent)
+        self._server = srv
+        t = threading.Thread(target=self._serve_loop, args=(srv,), daemon=True)
+        self._thread = t
+        try:
+            t.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def _serve_loop(self, srv: Any) -> None:
+        self._serving_started = True
+        try:
+            srv.serve_forever()
+        finally:
+            self._serving_started = False
+
+    def stop(self) -> None:
+        if self._server is not None:
+            if self._serving_started:
+                try:
+                    self._server.shutdown()
+                except Exception:
+                    pass
+            try:
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._serving_started = False
+        # Only unlink the UDS if THIS server instance bound it and (st_dev, st_ino) still match
+        if self.uds_path and self._bound_uds_id is not None and os.path.lexists(self.uds_path):
+            try:
+                st = os.lstat(self.uds_path)
+                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == self._bound_uds_id:
+                    os.unlink(self.uds_path)
+            except OSError:
+                pass
+        self._bound_uds_id = None
+        if self._uds_lock_fd is not None:
+            try:
+                os.close(self._uds_lock_fd)
+            except OSError:
+                pass
+            self._uds_lock_fd = None
+
+
+__all__ = [
+    "GatewayValidationError",
+    "sanitize_inbound_headers",
+    "validate_openai_chat_request",
+    "validate_anthropic_messages_request",
+    "mask_provider_request",
+    "UpstreamAttemptResult",
+    "GatewayResponse",
+    "GatewayV2Dispatcher",
+    "PrivateGatewayV2Server",
+]

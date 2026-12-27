@@ -4,6 +4,14 @@ HyperGate is an ultra-low-latency, zero-overhead intelligent inference router an
 
 ---
 
+## v2.0 Gate G2 & G3 Additions (`budget_v2.py`, `retention_policy.py`, `egress_policy.py`, `gateway_v2.py`, `webhook_worker_v2.py`)
+
+- **`BudgetLedgerV2` (`budget_v2.py`):** Checked `i128` micro-dollar arithmetic (`1 USD = 1_000_000 micro_usd`), exclusive terminal reservation states (`RESERVED -> DISPATCHED|RELEASED|EXPIRED`, `DISPATCHED -> SETTLED|UNKNOWN_OUTCOME`), atomic multi-scope limits (`session`/`principal`/`team`/`org`), overrun breakers, SQLite WAL-reset safety check (`single_coordinator=False` fail-closed default), `SAVEPOINT` nesting, `require_outermost_tx()`, and `PostgresBudgetBackend` (`SELECT ... FOR UPDATE`).
+- **`SignedWebhookWorker` (`webhook_worker_v2.py`):** Constant-time HMAC-SHA256 verification binding `timestamp.delivery_id.body` by default (`bind_delivery_id=True`), `<=300s` skew check, strict JSON parsing, single-TX claim+reserve+dispatch, and fail-closed `AuthoritativeEnforcer` `ALLOW_LIVE` check.
+- **`GatewayV2Dispatcher` & `PrivateGatewayV2Server` (`gateway_v2.py`):** Loopback/UDS private gateway enforcing `store=false`, `RetentionPolicy`, `EgressPolicy` (`PinnedEgressHTTPAdapter`), `ThreeRepMasker`, and bounded SSE streaming (`stream_transport` w/ `StructuredStreamUnmasker`, `10,000` events / `4 MiB` cap).
+
+---
+
 ## 1. Architectural Architecture & Routing Hierarchy
 
 HyperGate classifies incoming requests dynamically into a 4-tier cascade:

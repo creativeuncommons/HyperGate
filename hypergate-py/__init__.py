@@ -57,6 +57,17 @@ from .webhook_worker_v2 import (
     verify_webhook_signature,
     SignedWebhookWorker,
 )
+from .ast_code_graph import (
+    EXPERIMENTAL as AST_CODE_GRAPH_EXPERIMENTAL,
+    GroupMembershipState,
+    SymbolACL,
+    GraphIdentity,
+    GraphNode,
+    GraphSliceResult,
+    is_node_authorized,
+    acl_filter_graph_traversal,
+    ASTCodeGraph,
+)
 
 __all__ = [
     "HyperGateClient",
@@ -103,4 +114,13 @@ __all__ = [
     "sign_webhook_payload",
     "verify_webhook_signature",
     "SignedWebhookWorker",
+    "AST_CODE_GRAPH_EXPERIMENTAL",
+    "GroupMembershipState",
+    "SymbolACL",
+    "GraphIdentity",
+    "GraphNode",
+    "GraphSliceResult",
+    "is_node_authorized",
+    "acl_filter_graph_traversal",
+    "ASTCodeGraph",
 ]

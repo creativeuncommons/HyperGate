@@ -80,6 +80,26 @@ flowchart TD
 | **[🚪 HyperGate](https://github.com/creativeuncommons/HyperGate)** | **Inference Router & Tool Pruner** *(This Package)* | Sub-millisecond BM25 inverted index tool pruner, System-1 classifier, and budget kill-switch. | Shrinks 500+ tool schemas down to relevant sets in $<1\text{ms}$ (saving $70\text{--}90\%$ context tokens) and hard-stops runaway agent spend. |
 | **[🔌 ZeroMCP](https://github.com/creativeuncommons/ZeroMCP)** | **Tool Protocol & CAS Engine** | Zero-dependency Model Context Protocol (MCP) runtime (stdio/SSE) with CAS storage. | High-speed ($<25\text{µs}$) tool execution; automatically offloads megabyte tool outputs to CAS so the LLM context never blows up. |
 | **[🌲 AgentTrace](https://github.com/creativeuncommons/AgentTrace)** | **Distributed Telemetry & Auditing** | W3C traceparent context propagation, GenAI semantic conventions, and native OTLP export. | Provides distributed end-to-end trace trees of every state change, redaction event, prompt token cost, and tool execution. |
+| **[🔒 ZeroGuard](https://github.com/creativeuncommons/ZeroGuard)** | **Deterministic Policy Firewall** | Sub-millisecond shell argv lexer, `AGENTS.md` linter, killswitch, and surrogate egress blocking. | Pre-filters banned tools before BM25 ranking and halts unauthorized tool/shell calls before execution. |
+
+### Standalone `v2.0.0` Quickstart (No Full ZeroStack Required)
+
+Use `HyperGate` alone for BM25 tool pruning (`ToolPruner`) and `HyperGateRouter` (`PYTHONPATH=hypergate-py`). For `v2.0.0` RFC 8785-digested controls (`BudgetLedgerV2`, `EgressPolicy`, `RetentionPolicy`, `PrivateGatewayV2Server`, `SignedWebhookWorker`, experimental `ASTCodeGraph`), also include `ZeroMCP/zeromcp-py` on `PYTHONPATH` for the shared pure-stdlib `zeromcp_jcs` serializer:
+
+```bash
+PYTHONPATH=hypergate-py:../ZeroMCP/zeromcp-py python3 -c '
+from budget_v2 import BudgetLedgerV2
+ledger = BudgetLedgerV2("./budget.db", single_coordinator=True)
+ledger.configure_scope("team", "analytics", 5_000_000)  # $5.00
+res = ledger.reserve({"team": "analytics"}, 25_000)
+ledger.mark_dispatched(res.reservation_id, audit_intent={"op": "demo"})
+ledger.settle(res.reservation_id, 18_400)
+print(ledger.get_scope_balance("team", "analytics"))
+ledger.close()
+'
+```
+
+> **Common 2-Package Pairing:** Pair **HyperGate + [ZeroMCP](https://github.com/creativeuncommons/ZeroMCP)** (read-only SQL/MCP + BM25 pruning) or **HyperGate + [ZeroLeak](https://github.com/creativeuncommons/ZeroLeak)** (private PII-scrubbing gateway). Need the full 6-engine stack? See [ZeroStack](https://github.com/creativeuncommons/ZeroStack).
 
 ---
 

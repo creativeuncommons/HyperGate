@@ -54,7 +54,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 try:
     from .egress_policy import EgressError, EgressPolicy, EgressPostFirstByteError, EgressRedirectError, PinnedEgressHTTPAdapter
@@ -88,6 +88,10 @@ try:
         UnmappableProvenanceError,
         build_shadow_segments,
     )
+    try:
+        from zeroleak_v2 import SUPPORTED_UNICODE_VERSIONS
+    except ImportError:
+        SUPPORTED_UNICODE_VERSIONS = frozenset({"13.0.0", "14.0.0", "15.0.0", "15.1.0"})
 except ImportError:
     from zeroleak.zeroleak_v2 import (
         StreamProtocolError,
@@ -98,6 +102,10 @@ except ImportError:
         UnmappableProvenanceError,
         build_shadow_segments,
     )
+    try:
+        from zeroleak.zeroleak_v2 import SUPPORTED_UNICODE_VERSIONS
+    except ImportError:
+        SUPPORTED_UNICODE_VERSIONS = frozenset({"13.0.0", "14.0.0", "15.0.0", "15.1.0"})
 
 
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -963,13 +971,26 @@ class GatewayV2Dispatcher:
         allow_self_account_binding: bool = False,
         transport_enforces_egress: bool = False,
         strict_unicode_version: bool = True,
+        exact_rust_unicode_parity: bool = False,
     ):
-        for flag in (require_auth, allow_unbudgeted, allow_unmasked, allow_self_account_binding, transport_enforces_egress, strict_unicode_version):
+        for flag in (
+            require_auth,
+            allow_unbudgeted,
+            allow_unmasked,
+            allow_self_account_binding,
+            transport_enforces_egress,
+            strict_unicode_version,
+            exact_rust_unicode_parity,
+        ):
             if type(flag) is not bool:
                 raise ValueError("Boolean flags must be exact bools")
-        if strict_unicode_version and unicodedata.unidata_version != UNICODE_VERSION_EXPECTED:
+        if exact_rust_unicode_parity and unicodedata.unidata_version != UNICODE_VERSION_EXPECTED:
             raise RuntimeError(
                 f"Runtime Unicode version {unicodedata.unidata_version!r} != expected {UNICODE_VERSION_EXPECTED!r}"
+            )
+        if strict_unicode_version and unicodedata.unidata_version not in SUPPORTED_UNICODE_VERSIONS:
+            raise RuntimeError(
+                f"Runtime Unicode version {unicodedata.unidata_version!r} not in supported matrix {sorted(SUPPORTED_UNICODE_VERSIONS)}"
             )
         if upstream_transport is not None and not transport_enforces_egress:
             raise ValueError("Custom upstream_transport must declare transport_enforces_egress=True")
@@ -1969,12 +1990,161 @@ class PrivateGatewayV2Server:
             self._uds_lock_fd = None
 
 
+def parse_sse_byte_stream(
+    byte_chunks: Iterable[bytes],
+    *,
+    protocol: str = "openai",
+    max_events: int = 20_000,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> Iterator[Dict[str, Any]]:
+    """
+    Incrementally parse an SSE byte stream (OpenAI or Anthropic) into strict JSON dicts.
+    Skips comments and empty keepalives, merges multi-line `data:` fields, stops cleanly
+    on OpenAI `data: [DONE]`, and fails closed on size/event limits or malformed JSON.
+    """
+    if protocol not in ("openai", "anthropic"):
+        raise ValueError(f"Unsupported SSE protocol: {protocol!r}")
+    decoder = __import__("codecs").getincrementaldecoder("utf-8")("strict")
+    buf = ""
+    total_bytes = 0
+    event_count = 0
+    cur_event: Optional[str] = None
+    data_lines: List[str] = []
+    done = False
+
+    def _flush_event() -> Optional[Dict[str, Any]]:
+        nonlocal cur_event, data_lines, event_count, done
+        if not data_lines:
+            cur_event = None
+            return None
+        payload_str = "\n".join(data_lines)
+        ev_type = cur_event
+        cur_event = None
+        data_lines = []
+        if protocol == "openai" and payload_str.strip() == "[DONE]":
+            done = True
+            return None
+        try:
+            obj = parse_json_strict(payload_str)
+        except Exception as exc:
+            raise GatewayValidationError(502, "UPSTREAM_SSE_INVALID", f"Malformed SSE JSON event: {exc}") from exc
+        if type(obj) is not dict:
+            raise GatewayValidationError(502, "UPSTREAM_SSE_INVALID", "SSE data payload must be a JSON object")
+        if protocol == "anthropic" and ev_type and "type" not in obj:
+            obj["type"] = ev_type
+        event_count += 1
+        if event_count > max_events:
+            raise GatewayValidationError(502, "STREAM_LIMIT_EXCEEDED", f"SSE stream exceeded {max_events} events")
+        return obj
+
+    def _handle_line(raw_line: str) -> Optional[Dict[str, Any]]:
+        nonlocal cur_event
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if line == "":
+            return _flush_event()
+        if line.startswith(":"):
+            return None
+        if line.startswith("event:"):
+            cur_event = line[6:].lstrip(" ")
+            return None
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+            return None
+        return None
+
+    for chunk in byte_chunks:
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise GatewayValidationError(502, "STREAM_LIMIT_EXCEEDED", f"SSE stream exceeded {max_bytes} bytes")
+        try:
+            buf += decoder.decode(chunk)
+        except UnicodeDecodeError as exc:
+            raise GatewayValidationError(502, "UPSTREAM_SSE_INVALID", f"Invalid UTF-8 in SSE stream: {exc}") from exc
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            ev = _handle_line(line)
+            if ev is not None:
+                yield ev
+            if done:
+                return
+
+    try:
+        buf += decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise GatewayValidationError(502, "UPSTREAM_SSE_INVALID", f"Truncated UTF-8 in SSE stream: {exc}") from exc
+    if buf:
+        ev = _handle_line(buf)
+        if ev is not None:
+            yield ev
+        if done:
+            return
+    tail_ev = _flush_event()
+    if tail_ev is not None:
+        yield tail_ev
+
+
+def make_pinned_sse_stream_transport(
+    egress_adapter: PinnedEgressHTTPAdapter,
+    route_url_resolver: Callable[[str], str],
+    route_auth_headers_resolver: Optional[Callable[[str], Dict[str, str]]] = None,
+    *,
+    max_events: int = 20_000,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> Callable[[str, str, Dict[str, Any], Dict[str, str]], Iterator[Dict[str, Any]]]:
+    """
+    Build a `GatewayV2Dispatcher(stream_transport=...)` backed by `PinnedEgressHTTPAdapter`.
+    Reuses DNS IP pinning, CIDR validation, redirect blocking, and size bounds fail-closed.
+    """
+    def _transport(
+        route_id: str,
+        protocol: str,
+        masked_body: Dict[str, Any],
+        safe_headers: Dict[str, str],
+    ) -> Iterator[Dict[str, Any]]:
+        url = route_url_resolver(route_id)
+        hdrs = dict(safe_headers)
+        hdrs["Content-Type"] = "application/json"
+        hdrs["Accept"] = "text/event-stream"
+        if route_auth_headers_resolver is not None:
+            auth_hdrs = route_auth_headers_resolver(route_id)
+            if not isinstance(auth_hdrs, Mapping):
+                raise GatewayValidationError(503, "AUTH_HEADER_ERROR", "Invalid route auth headers")
+            for k, v in auth_hdrs.items():
+                hdrs[str(k)] = str(v)
+        body_bytes = json.dumps(masked_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        resp = egress_adapter.request(
+            "POST",
+            url,
+            headers=hdrs,
+            body=body_bytes,
+            max_response_bytes=max_bytes,
+        )
+        if resp.status != 200:
+            raise GatewayValidationError(
+                502,
+                "UPSTREAM_STREAM_ERROR",
+                f"Upstream streaming route {route_id!r} returned HTTP {resp.status}",
+            )
+        return parse_sse_byte_stream(
+            (resp.body,),
+            protocol=protocol,
+            max_events=max_events,
+            max_bytes=max_bytes,
+        )
+
+    return _transport
+
+
 __all__ = [
     "GatewayValidationError",
     "sanitize_inbound_headers",
     "validate_openai_chat_request",
     "validate_anthropic_messages_request",
     "mask_provider_request",
+    "parse_sse_byte_stream",
+    "make_pinned_sse_stream_transport",
     "UpstreamAttemptResult",
     "GatewayResponse",
     "GatewayV2Dispatcher",

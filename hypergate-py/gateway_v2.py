@@ -933,6 +933,11 @@ class GatewayV2Dispatcher:
         disclosure_authorizer: Optional[Callable[[str, str, str], bool]] = None,
         identity_disclosure_authorizer: Optional[Callable[[Optional[IdentityContext], str, str, str], bool]] = None,
         reserve_attempt_fn: Optional[Callable[[int, str, Optional[IdentityContext]], bool]] = None,
+        stream_accounting_hooks: Optional[Mapping[str, Callable[..., Any]]] = None,
+        max_raw_stream_events: int = 20_000,
+        max_raw_stream_bytes: int = 8 * 1024 * 1024,
+        max_single_event_bytes: int = 512 * 1024,
+        stream_timeout_s: float = 120.0,
         clock_ms: Optional[Callable[[], int]] = None,
         allowed_anthropic_betas: FrozenSet[str] = frozenset(),
         require_auth: bool = True,
@@ -969,6 +974,11 @@ class GatewayV2Dispatcher:
         self.disclosure_authorizer = disclosure_authorizer
         self.identity_disclosure_authorizer = identity_disclosure_authorizer
         self.reserve_attempt_fn = reserve_attempt_fn
+        self.stream_accounting_hooks = dict(stream_accounting_hooks) if stream_accounting_hooks is not None else None
+        self.max_raw_stream_events = int(max_raw_stream_events)
+        self.max_raw_stream_bytes = int(max_raw_stream_bytes)
+        self.max_single_event_bytes = int(max_single_event_bytes)
+        self.stream_timeout_s = float(stream_timeout_s)
         self.clock_ms = clock_ms
         self.allowed_anthropic_betas = frozenset(allowed_anthropic_betas)
         self.require_auth = require_auth
@@ -1143,8 +1153,12 @@ class GatewayV2Dispatcher:
                     return self._err(403, "EGRESS_DEFAULT_DENY", "Configured EgressPolicy denies all outbound targets")
                 if self.masker is None and not self.allow_unmasked:
                     return self._err(503, "MASKER_REQUIRED", "ThreeRepMasker is required unless allow_unmasked=True")
-                if self.reserve_attempt_fn is None and not self.allow_unbudgeted:
-                    return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn is required unless allow_unbudgeted=True")
+                if (
+                    self.reserve_attempt_fn is None
+                    and self.stream_accounting_hooks is None
+                    and not self.allow_unbudgeted
+                ):
+                    return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn or stream_accounting_hooks is required unless allow_unbudgeted=True")
                 now_ms_s = self._read_clock_ms()
                 if now_ms_s is None:
                     return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms is required")
@@ -1163,13 +1177,22 @@ class GatewayV2Dispatcher:
                 )
                 if not s_ret.allowed:
                     return self._err(403, s_ret.error_code or "RETENTION_POLICY_DENIED", s_ret.reason)
-                if self.reserve_attempt_fn is not None:
+                # Fail closed if an EgressPolicy is active without a route_url_resolver
+                if active_egress_s is not None and self.route_url_resolver is None:
+                    return self._err(403, "EGRESS_DESTINATION_DENIED", "route_url_resolver is required when EgressPolicy is active on streaming routes")
+                # P1-18: Enforce EgressPolicy target matching on streaming route URL when resolver is configured
+                if self.route_url_resolver is not None:
                     try:
-                        ok_s_budget = self.reserve_attempt_fn(0, s_route, identity) is True
+                        s_url = self.route_url_resolver(s_route)
+                        from egress_policy import _parse_and_validate_url
+                        scheme_s, host_s, port_s, _path_s = _parse_and_validate_url(s_url)
                     except Exception:
-                        ok_s_budget = False
-                    if not ok_s_budget:
-                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for streaming route {s_route!r}", attempts=0)
+                        return self._err(403, "EGRESS_DESTINATION_DENIED", f"Invalid streaming route URL for {s_route!r}")
+                    if active_egress_s is not None and not any(
+                        r.matches_target(host_s, port_s, scheme_s) for r in active_egress_s.rules
+                    ):
+                        return self._err(403, "EGRESS_DESTINATION_DENIED", f"Streaming target {scheme_s}://{host_s}:{port_s} denied by EgressPolicy")
+                # P1-19: Mask BEFORE reserving budget so masking errors never strand a hold
                 try:
                     s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
                 except GatewayValidationError as exc:
@@ -1177,41 +1200,103 @@ class GatewayV2Dispatcher:
                 s_masked["model"] = s_att.model
                 if protocol == "openai":
                     s_masked["store"] = False
-                s_unmasker = (
-                    StructuredStreamUnmasker(
-                        self.masker.engine,
-                        vault_trace_id,
-                        protocol,
-                        disclosure_authorizer=self._build_disclosure_authorizer(identity),
-                    )
-                    if self.masker is not None
-                    else None
-                )
+
+                s_hooks = self.stream_accounting_hooks
+                if s_hooks is not None:
+                    _req_hook_keys = ("reserve", "dispatch", "release", "settle", "mark_unknown_outcome")
+                    missing_hk = [k for k in _req_hook_keys if not callable(s_hooks.get(k))]
+                    if missing_hk:
+                        return self._err(503, "BUDGET_HOOKS_INCOMPLETE", f"stream_accounting_hooks missing required callable(s): {missing_hk}")
+                s_res_token = None
+                s_dispatched = False
+                if s_hooks is not None:
+                    try:
+                        s_res_token = s_hooks["reserve"](0, s_route, identity)
+                    except Exception:
+                        s_res_token = None
+                    if not s_res_token:
+                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for streaming route {s_route!r}", attempts=0)
+                    try:
+                        s_hooks["dispatch"](s_res_token, s_route, identity)
+                        s_dispatched = True
+                    except Exception:
+                        try:
+                            s_hooks["release"](s_res_token)
+                        except Exception:
+                            pass
+                        return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for streaming route {s_route!r}", attempts=0)
+                elif self.reserve_attempt_fn is not None:
+                    try:
+                        ok_s_budget = self.reserve_attempt_fn(0, s_route, identity) is True
+                    except Exception:
+                        ok_s_budget = False
+                    if not ok_s_budget:
+                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for streaming route {s_route!r}", attempts=0)
+                    s_dispatched = True
+
                 out_events: List[Dict[str, Any]] = []
                 stream_bytes = 0
+                raw_events_seen = 0
+                raw_bytes_seen = 0
                 max_stream_events = 10_000
                 max_stream_bytes = 4 * 1024 * 1024
+                import time as _t_stream
+                stream_deadline = _t_stream.monotonic() + self.stream_timeout_s
                 stream_iter = None
+                stream_failed_code: Optional[str] = None
+                settle_failed = False
                 try:
+                    s_unmasker = (
+                        StructuredStreamUnmasker(
+                            self.masker.engine,
+                            vault_trace_id,
+                            protocol,
+                            disclosure_authorizer=self._build_disclosure_authorizer(identity),
+                        )
+                        if self.masker is not None
+                        else None
+                    )
                     stream_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
                     for raw_ev in stream_iter:
+                        if _t_stream.monotonic() >= stream_deadline:
+                            stream_failed_code = "STREAM_TIMEOUT"
+                            return self._err(504, "STREAM_TIMEOUT", "Streaming wall-clock deadline exceeded", attempts=1)
+                        raw_events_seen += 1
+                        if raw_events_seen > self.max_raw_stream_events:
+                            stream_failed_code = "STREAM_LIMIT_EXCEEDED"
+                            return self._err(502, "STREAM_LIMIT_EXCEEDED", "Raw stream event count cap exceeded", attempts=1)
+                        ev_raw_len = len(json.dumps(raw_ev, separators=(",", ":")).encode("utf-8"))
+                        if ev_raw_len > self.max_single_event_bytes:
+                            stream_failed_code = "STREAM_LIMIT_EXCEEDED"
+                            return self._err(502, "STREAM_LIMIT_EXCEEDED", "Single raw stream event exceeded size cap", attempts=1)
+                        raw_bytes_seen += ev_raw_len
+                        if raw_bytes_seen > self.max_raw_stream_bytes:
+                            stream_failed_code = "STREAM_LIMIT_EXCEEDED"
+                            return self._err(502, "STREAM_LIMIT_EXCEEDED", "Raw stream byte cap exceeded", attempts=1)
                         if s_unmasker is not None:
                             emitted = s_unmasker.process_event(raw_ev)
                         else:
                             emitted = [raw_ev]
                         for ev_item in emitted:
                             if len(out_events) >= max_stream_events:
+                                stream_failed_code = "STREAM_LIMIT_EXCEEDED"
                                 return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream event count cap exceeded", attempts=1)
                             stream_bytes += len(json.dumps(ev_item, separators=(",", ":")).encode("utf-8"))
                             if stream_bytes > max_stream_bytes:
+                                stream_failed_code = "STREAM_LIMIT_EXCEEDED"
                                 return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream byte cap exceeded", attempts=1)
                             out_events.append(ev_item)
                     if s_unmasker is not None:
                         s_unmasker.finalize()
                 except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded):
+                    stream_failed_code = "STREAM_VALIDATION_FAILED"
                     return self._err(502, "STREAM_VALIDATION_FAILED", "Upstream stream validation failed", attempts=1)
                 except Exception:
+                    stream_failed_code = "UPSTREAM_ERROR"
                     return self._err(502, "UPSTREAM_ERROR", "Upstream streaming request failed", attempts=1)
+                except BaseException:
+                    stream_failed_code = "STREAM_ABORTED"
+                    raise
                 finally:
                     close_fn = getattr(stream_iter, "close", None)
                     if callable(close_fn):
@@ -1219,10 +1304,27 @@ class GatewayV2Dispatcher:
                             close_fn()
                         except Exception:
                             pass
+                    if s_hooks is not None and s_res_token is not None and s_dispatched:
+                        if stream_failed_code is None:
+                            try:
+                                s_hooks["settle"](s_res_token, out_events)
+                            except Exception:
+                                settle_failed = True
+                                try:
+                                    s_hooks["mark_unknown_outcome"](s_res_token, "stream_settle_error")
+                                except Exception:
+                                    pass
+                        else:
+                            try:
+                                s_hooks["mark_unknown_outcome"](s_res_token, stream_failed_code)
+                            except Exception:
+                                pass
+                if settle_failed:
+                    return self._err(502, "STREAM_SETTLE_FAILED", "Stream completed but budget settlement failed; liability retained", attempts=1)
                 return GatewayResponse(
                     status=200,
-                    body={"events": out_events, "stream": True},
-                    headers={"content-type": "text/event-stream"},
+                    body={"events": out_events, "stream": True, "protocol": protocol},
+                    headers={"content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache"},
                     route_used=s_route,
                     attempts=1,
                     outbound_bodies=(s_masked,),
@@ -1466,6 +1568,38 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, body: Dict[str, Any], headers: Optional[Mapping[str, str]] = None) -> None:
+        is_sse = (
+            status == 200
+            and isinstance(body, dict)
+            and body.get("stream") is True
+            and isinstance(body.get("events"), list)
+        )
+        if is_sse:
+            proto = str(body.get("protocol", "openai"))
+            parts: List[str] = []
+            for ev in body["events"]:
+                ev_json = json.dumps(ev, ensure_ascii=True, separators=(",", ":"))
+                if proto == "anthropic" and isinstance(ev, dict) and isinstance(ev.get("type"), str):
+                    ev_type = ev["type"].replace("\r", "").replace("\n", "")
+                    parts.append(f"event: {ev_type}\ndata: {ev_json}\n\n")
+                else:
+                    parts.append(f"data: {ev_json}\n\n")
+            if proto == "openai":
+                parts.append("data: [DONE]\n\n")
+            raw = "".join(parts).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            if headers:
+                for k, v in _filter_response_headers(headers).items():
+                    if k.lower() not in ("content-type", "cache-control", "content-length", "connection"):
+                        self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -1473,7 +1607,8 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         if headers:
             for k, v in _filter_response_headers(headers).items():
-                self.send_header(k, v)
+                if k.lower() not in ("content-type", "content-length", "connection"):
+                    self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1558,18 +1693,48 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
                     return
                 preauth_done = True
 
-            raw_body = self.rfile.read(content_len)
+            # P1-16: Incremental read1() with per-chunk remaining monotonic deadline
+            body_buf = bytearray()
+            conn_sock = getattr(self, "connection", None)
+            while len(body_buf) < content_len:
+                rem_s = _deadline - _t_deadline.monotonic()
+                if rem_s <= 0:
+                    self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
+                    return
+                if conn_sock is not None and hasattr(conn_sock, "settimeout"):
+                    try:
+                        conn_sock.settimeout(max(0.001, rem_s))
+                    except Exception:
+                        pass
+                want = min(65536, content_len - len(body_buf))
+                try:
+                    if hasattr(self.rfile, "read1"):
+                        chunk = self.rfile.read1(want)
+                    else:
+                        chunk = self.rfile.read(want)
+                except (TimeoutError, OSError):
+                    self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
+                    return
+                if not chunk:
+                    break
+                body_buf.extend(chunk)
             if _deadline_exceeded():
                 self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
                 return
+            raw_body = bytes(body_buf)
+            if conn_sock is not None and hasattr(conn_sock, "settimeout"):
+                try:
+                    conn_sock.settimeout(float(getattr(self.server, "request_deadline_s", DEFAULT_HANDLER_TIMEOUT_S)))
+                except Exception:
+                    pass
             if len(raw_body) != content_len:
                 self._send(400, {"error": {"code": "REQUEST_FRAMING_DENIED", "message": "Truncated request body"}})
                 return
             try:
                 body_text = raw_body.decode("utf-8")
                 parsed = parse_json_strict(body_text)
-            except Exception as exc:
-                self._send(400, {"error": {"code": "REQUEST_INVALID", "message": f"Invalid strict JSON: {exc}"}})
+            except Exception:
+                self._send(400, {"error": {"code": "REQUEST_INVALID", "message": "Invalid strict JSON request body"}})
                 return
             if type(parsed) is not dict:
                 self._send(400, {"error": {"code": "REQUEST_INVALID", "message": "Request body must be a JSON object"}})

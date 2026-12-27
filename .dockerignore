@@ -3,6 +3,8 @@ target/
 __pycache__/
 .git/
 .DS_Store
-.hypergate/
+bridges/
+review_consensus_sentinel.py
 dist/
+dist_promoted/
 scratch/

@@ -201,11 +201,8 @@ def _default_clock_ms() -> int:
 
 
 def _canon_jcs(payload: Mapping[str, Any]) -> str:
-    try:
-        from zeromcp_jcs import jcs_dumps
-        return jcs_dumps(dict(payload))
-    except ImportError:
-        return json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    from zeromcp_jcs import jcs_dumps
+    return jcs_dumps(dict(payload))
 
 
 def _normalize_scopes_arg(scopes: Mapping[str, str]) -> Tuple[Tuple[str, str], ...]:
@@ -229,7 +226,11 @@ def _sqlite_connect_hardened(db_path: str) -> sqlite3.Connection:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    jm_row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+    jm = str(jm_row[0]).lower() if jm_row else ""
+    if jm != "wal":
+        conn.close()
+        raise BudgetError("SQLITE_WAL_UNSAFE", f"Failed to enable SQLite WAL journal_mode (got {jm!r})")
     conn.execute("PRAGMA synchronous=FULL;")
     conn.execute("PRAGMA busy_timeout=500;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -754,6 +755,23 @@ class BudgetLedgerV2:
                 raise BudgetError("BUDGET_ARITHMETIC_OVERFLOW", f"Scope {st}:{sid} balance overflow")
             available = lim - comm - resv
             if amt > available:
+                if idempotency_key is not None:
+                    ex_retry = tx.fetchone(
+                        f"""
+                        SELECT reservation_id, idempotency_key, state, reserved_micro_usd,
+                               actual_micro_usd, released_micro_usd, overrun, breaker_tripped,
+                               scopes_json, created_at_ms, expires_at_ms, updated_at_ms,
+                               settled_at_ms, audit_intent_sha256, reconciliation_note
+                        FROM {tx.t_res}
+                        WHERE idempotency_key = ?
+                        """,
+                        (idempotency_key,),
+                    )
+                    if ex_retry is not None:
+                        ex = self._row_to_reservation(ex_retry)
+                        if ex.reserved_micro_usd != amt or ex.scopes != scope_pairs:
+                            raise BudgetError("BUDGET_IDEMPOTENCY_CONFLICT", "idempotency_key reused with different amount or scopes")
+                        return ex
                 raise BudgetError(
                     "BUDGET_EXCEEDED",
                     f"Insufficient budget in {st}:{sid} (requested={amt}, available={available})",
@@ -765,16 +783,62 @@ class BudgetLedgerV2:
                 f"UPDATE {tx.t_scopes} SET reserved_micro_usd = ?, updated_at_ms = ? WHERE scope_type = ? AND scope_id = ?",
                 (resv + amt, now_ms, st, sid),
             )
-        tx.execute_raw(
-            f"""
-            INSERT INTO {tx.t_res} (
-                reservation_id, idempotency_key, state, reserved_micro_usd,
-                released_micro_usd, overrun, breaker_tripped, scopes_json,
-                created_at_ms, expires_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, 0, {'FALSE' if tx.is_postgres else '0'}, {'FALSE' if tx.is_postgres else '0'}, ?, ?, ?, ?)
-            """,
-            (rid, idempotency_key, ReservationState.RESERVED.value, amt, scopes_json, now_ms, exp_ms, now_ms),
-        )
+        if tx.is_postgres and idempotency_key is not None:
+            tx.execute_raw("SAVEPOINT zs_idem_sp")
+            try:
+                cur = tx.execute_raw(
+                    f"""
+                    INSERT INTO {tx.t_res} (
+                        reservation_id, idempotency_key, state, reserved_micro_usd,
+                        released_micro_usd, overrun, breaker_tripped, scopes_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, 0, FALSE, FALSE, ?, ?, ?, ?)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    """,
+                    (rid, idempotency_key, ReservationState.RESERVED.value, amt, scopes_json, now_ms, exp_ms, now_ms),
+                )
+                # Capture rowcount IMMEDIATELY before RELEASE SAVEPOINT resets shared psycopg2 cursor.rowcount to -1
+                inserted_rc = cur.rowcount
+                tx.execute_raw("RELEASE SAVEPOINT zs_idem_sp")
+            except BaseException:
+                tx.execute_raw("ROLLBACK TO SAVEPOINT zs_idem_sp")
+                tx.execute_raw("RELEASE SAVEPOINT zs_idem_sp")
+                raise
+            if inserted_rc != 1:
+                # Concurrent winner inserted same idempotency_key — rollback our scope updates and return winner
+                for st, sid, _lim, _comm, resv, _brk in balances:
+                    tx.execute_raw(
+                        f"UPDATE {tx.t_scopes} SET reserved_micro_usd = ?, updated_at_ms = ? WHERE scope_type = ? AND scope_id = ?",
+                        (resv, now_ms, st, sid),
+                    )
+                existing_pg = tx.fetchone(
+                    f"""
+                    SELECT reservation_id, idempotency_key, state, reserved_micro_usd,
+                           actual_micro_usd, released_micro_usd, overrun, breaker_tripped,
+                           scopes_json, created_at_ms, expires_at_ms, updated_at_ms,
+                           settled_at_ms, audit_intent_sha256, reconciliation_note
+                    FROM {tx.t_res}
+                    WHERE idempotency_key = ?
+                    """,
+                    (idempotency_key,),
+                )
+                if existing_pg is None:
+                    raise BudgetError("BUDGET_IDEMPOTENCY_CONFLICT", "Concurrent idempotency conflict")
+                ex = self._row_to_reservation(existing_pg)
+                if ex.reserved_micro_usd != amt or ex.scopes != scope_pairs:
+                    raise BudgetError("BUDGET_IDEMPOTENCY_CONFLICT", "idempotency_key reused with different amount or scopes")
+                return ex
+        else:
+            tx.execute_raw(
+                f"""
+                INSERT INTO {tx.t_res} (
+                    reservation_id, idempotency_key, state, reserved_micro_usd,
+                    released_micro_usd, overrun, breaker_tripped, scopes_json,
+                    created_at_ms, expires_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, 0, {'FALSE' if tx.is_postgres else '0'}, {'FALSE' if tx.is_postgres else '0'}, ?, ?, ?, ?)
+                """,
+                (rid, idempotency_key, ReservationState.RESERVED.value, amt, scopes_json, now_ms, exp_ms, now_ms),
+            )
         return BudgetReservation(
             reservation_id=rid,
             state=ReservationState.RESERVED,
@@ -811,13 +875,15 @@ class BudgetLedgerV2:
         *,
         nonce: Optional[str] = None,
         audit_intent: Optional[Mapping[str, Any]] = None,
-        now_ms: int,
+        now_ms: Optional[int] = None,
     ) -> BudgetReservation:
         row = self._load_reservation(tx, reservation_id, for_update=True)
+        # Resample trusted clock AFTER acquiring row lock when now_ms is not explicitly pinned
+        eff_now_ms = self._now_ms() if now_ms is None else now_ms
         res = self._row_to_reservation(row)
         if res.state != ReservationState.RESERVED:
             raise BudgetError("BUDGET_INVALID_TRANSITION", f"Cannot dispatch reservation in state {res.state.value}")
-        if now_ms >= res.expires_at_ms:
+        if eff_now_ms >= res.expires_at_ms:
             raise BudgetError("BUDGET_RESERVATION_EXPIRED", f"Reservation {reservation_id!r} expired before dispatch")
 
         if nonce is not None:
@@ -826,12 +892,12 @@ class BudgetLedgerV2:
             if tx.is_postgres:
                 cur = tx.execute_raw(
                     f"INSERT INTO {tx.t_nonces} (nonce, reservation_id, consumed_at_ms) VALUES (?, ?, ?) ON CONFLICT (nonce) DO NOTHING",
-                    (nonce, reservation_id, now_ms),
+                    (nonce, reservation_id, eff_now_ms),
                 )
             else:
                 cur = tx.execute_raw(
                     f"INSERT OR IGNORE INTO {tx.t_nonces} (nonce, reservation_id, consumed_at_ms) VALUES (?, ?, ?)",
-                    (nonce, reservation_id, now_ms),
+                    (nonce, reservation_id, eff_now_ms),
                 )
             if cur.rowcount != 1:
                 raise BudgetError("APPROVAL_REPLAYED", "Approval nonce already consumed")
@@ -842,12 +908,12 @@ class BudgetLedgerV2:
             intent_sha = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
             tx.execute_raw(
                 f"INSERT INTO {tx.t_audit} (intent_id, reservation_id, intent_sha256, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?)",
-                (f"int-{uuid.uuid4().hex}", reservation_id, intent_sha, payload_json, now_ms),
+                (f"int-{uuid.uuid4().hex}", reservation_id, intent_sha, payload_json, eff_now_ms),
             )
 
         tx.execute_raw(
             f"UPDATE {tx.t_res} SET state = ?, updated_at_ms = ?, audit_intent_sha256 = ? WHERE reservation_id = ?",
-            (ReservationState.DISPATCHED.value, now_ms, intent_sha, reservation_id),
+            (ReservationState.DISPATCHED.value, eff_now_ms, intent_sha, reservation_id),
         )
         return BudgetReservation(
             reservation_id=res.reservation_id,
@@ -865,10 +931,13 @@ class BudgetLedgerV2:
         *,
         nonce: Optional[str] = None,
         audit_intent: Optional[Mapping[str, Any]] = None,
+        allow_missing_audit_intent: bool = False,
     ) -> BudgetReservation:
-        now_ms = self._now_ms()
+        self.require_outermost_tx()
+        if not allow_missing_audit_intent and (not isinstance(audit_intent, Mapping) or not audit_intent):
+            raise BudgetError("BUDGET_AUDIT_INTENT_REQUIRED", "Non-empty audit_intent is required at dispatch boundary")
         with self.atomic_tx() as tx:
-            return self._mark_dispatched_in_tx(tx, reservation_id, nonce=nonce, audit_intent=audit_intent, now_ms=now_ms)
+            return self._mark_dispatched_in_tx(tx, reservation_id, nonce=nonce, audit_intent=audit_intent, now_ms=None)
 
     def _release_in_tx(self, tx: Any, reservation_id: str, now_ms: int) -> BudgetReservation:
         row = self._load_reservation(tx, reservation_id, for_update=True)
@@ -922,28 +991,37 @@ class BudgetLedgerV2:
                 f"WHERE state = ? AND expires_at_ms <= ? ORDER BY reservation_id ASC LIMIT {lim}{suffix}",
                 (ReservationState.RESERVED.value, eff_now),
             )
+            parsed_rows: List[Tuple[str, int, List[Tuple[str, str]]]] = []
+            all_scopes: set[Tuple[str, str]] = set()
             for rid, amt_raw, scopes_raw in rows:
-                amt = int(amt_raw)
-                scopes_list = sorted((str(a), str(b)) for a, b in json.loads(scopes_raw))
-                for st, sid in scopes_list:
-                    srow = tx.fetchone(
-                        f"SELECT reserved_micro_usd FROM {tx.t_scopes} WHERE scope_type = ? AND scope_id = ?{suffix}",
-                        (st, sid),
-                    )
-                    if srow is None:
-                        raise BudgetError("BUDGET_INTEGRITY_ERROR", f"Missing scope row ({st}, {sid}) during expiration")
-                    cur_resv = int(srow[0])
-                    if cur_resv < amt:
-                        raise BudgetError("BUDGET_INTEGRITY_ERROR", f"Reserved underflow in {st}:{sid} during expiration")
-                    tx.execute_raw(
-                        f"UPDATE {tx.t_scopes} SET reserved_micro_usd = ?, updated_at_ms = ? WHERE scope_type = ? AND scope_id = ?",
-                        (cur_resv - amt, eff_now, st, sid),
-                    )
+                slist = sorted((str(a), str(b)) for a, b in json.loads(scopes_raw))
+                parsed_rows.append((str(rid), int(amt_raw), slist))
+                all_scopes.update(slist)
+            # Lock ALL distinct scopes in global sorted order to prevent PG deadlocks with reserve()
+            scope_resv: Dict[Tuple[str, str], int] = {}
+            for st, sid in sorted(all_scopes):
+                srow = tx.fetchone(
+                    f"SELECT reserved_micro_usd FROM {tx.t_scopes} WHERE scope_type = ? AND scope_id = ?{suffix}",
+                    (st, sid),
+                )
+                if srow is None:
+                    raise BudgetError("BUDGET_INTEGRITY_ERROR", f"Missing scope row ({st}, {sid}) during expiration")
+                scope_resv[(st, sid)] = int(srow[0])
+            for rid, amt, scopes_list in parsed_rows:
+                for sk in scopes_list:
+                    if scope_resv[sk] < amt:
+                        raise BudgetError("BUDGET_INTEGRITY_ERROR", f"Reserved underflow in {sk[0]}:{sk[1]} during expiration")
+                    scope_resv[sk] -= amt
                 tx.execute_raw(
                     f"UPDATE {tx.t_res} SET state = ?, released_micro_usd = ?, updated_at_ms = ? WHERE reservation_id = ?",
-                    (ReservationState.EXPIRED.value, amt, eff_now, str(rid)),
+                    (ReservationState.EXPIRED.value, amt, eff_now, rid),
                 )
-                expired_ids.append(str(rid))
+                expired_ids.append(rid)
+            for (st, sid), new_resv in sorted(scope_resv.items()):
+                tx.execute_raw(
+                    f"UPDATE {tx.t_scopes} SET reserved_micro_usd = ?, updated_at_ms = ? WHERE scope_type = ? AND scope_id = ?",
+                    (new_resv, eff_now, st, sid),
+                )
         return expired_ids
 
     def mark_unknown_outcome(self, reservation_id: str, reason: str = "timeout_or_abort") -> BudgetReservation:

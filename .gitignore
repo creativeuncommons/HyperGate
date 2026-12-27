@@ -10,6 +10,7 @@ traces/
 *.db-wal
 *.db-shm
 dist/
+dist_promoted/
 scratch/
 
 # Internal Development Tooling & Byzantine Review Sentinels

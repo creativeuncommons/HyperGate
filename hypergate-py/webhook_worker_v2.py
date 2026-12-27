@@ -36,7 +36,7 @@ MIN_WEBHOOK_SECRET_BYTES = 32
 DEFAULT_MAX_SKEW_SECONDS = 300
 DEFAULT_MAX_PAYLOAD_BYTES = 1 * 1024 * 1024
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_DELIVERY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SAFE_DELIVERY_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 _NONNEG_TS_RE = re.compile(r"^(?:0|[1-9][0-9]{0,18})$")
 
 
@@ -92,7 +92,9 @@ def verify_webhook_signature(
     if ts > INT64_MAX:
         return False, "WEBHOOK_TIMESTAMP_INVALID", "Timestamp exceeds i64::MAX"
     cur_s = int(time.time()) if now_s is None else int(now_s)
-    if max_skew_s < 0 or abs(cur_s - ts) > int(max_skew_s):
+    if max_skew_s < 0 or max_skew_s > DEFAULT_MAX_SKEW_SECONDS:
+        return False, "WEBHOOK_CONFIG_INVALID", "max_skew_s must be in [0, 300]"
+    if abs(cur_s - ts) > int(max_skew_s):
         return False, "WEBHOOK_TIMESTAMP_EXPIRED", "Timestamp outside allowed skew window"
     if type(signature_hex) is not str:
         return False, "WEBHOOK_SIGNATURE_INVALID", "Missing signature"
@@ -125,7 +127,11 @@ class SignedWebhookWorker:
         killswitch_client: Optional[Any] = None,
         enforcer: Optional[Any] = None,
         bind_delivery_id: bool = True,
-        allow_unbudgeted: bool = True,
+        allow_unbudgeted: Optional[bool] = None,
+        deployment_profile: str = "Solo/Local",
+        fixed_cost_handler: bool = False,
+        single_coordinator: bool = False,
+        vendor_backport_attested: bool = False,
         max_skew_s: int = DEFAULT_MAX_SKEW_SECONDS,
         max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
         clock_s: Optional[Callable[[], int]] = None,
@@ -134,32 +140,60 @@ class SignedWebhookWorker:
             raise ValueError(f"Webhook secret must be >= {MIN_WEBHOOK_SECRET_BYTES} bytes")
         if type(max_skew_s) is not int or max_skew_s < 0 or max_skew_s > 300:
             raise ValueError("max_skew_s must be an exact int in [0, 300]")
+        if allow_unbudgeted is None:
+            eff_allow_unbudgeted = (deployment_profile == "Solo/Local")
+        else:
+            eff_allow_unbudgeted = allow_unbudgeted
+        if type(bind_delivery_id) is not bool or type(eff_allow_unbudgeted) is not bool or type(fixed_cost_handler) is not bool:
+            raise ValueError("bind_delivery_id, allow_unbudgeted, and fixed_cost_handler must be strict booleans")
+        if deployment_profile != "Solo/Local":
+            if not bind_delivery_id:
+                raise ValueError("Enterprise SignedWebhookWorker requires bind_delivery_id=True")
+            if enforcer is None:
+                raise ValueError("Enterprise SignedWebhookWorker requires AuthoritativeEnforcer")
+            if killswitch_client is None:
+                raise ValueError("Enterprise SignedWebhookWorker requires KillswitchClient")
+            if not eff_allow_unbudgeted and budget_ledger is None:
+                raise ValueError("Enterprise SignedWebhookWorker requires BudgetLedgerV2 unless allow_unbudgeted=True")
         self._secret = bytes(secret)
         self.budget_ledger = budget_ledger
         self.killswitch_client = killswitch_client
         self.enforcer = enforcer
-        self.bind_delivery_id = bool(bind_delivery_id)
-        self.allow_unbudgeted = bool(allow_unbudgeted)
+        self.bind_delivery_id = bind_delivery_id
+        self.allow_unbudgeted = eff_allow_unbudgeted
+        self.deployment_profile = str(deployment_profile)
+        self.fixed_cost_handler = fixed_cost_handler
         self.max_skew_s = int(max_skew_s)
         self.max_payload_bytes = int(max_payload_bytes)
         self._clock_s = clock_s or (lambda: int(time.time()))
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
+        pg_b = getattr(budget_ledger, "_pg_backend", None) if budget_ledger is not None else None
+        self._t_deliveries = f"{pg_b.table_prefix}webhook_deliveries" if pg_b is not None else "webhook_deliveries"
 
         if dedupe_db_path is not None:
+            from budget_v2 import check_sqlite_wal_safety
+            check_sqlite_wal_safety(
+                single_coordinator=single_coordinator,
+                vendor_backport_attested=vendor_backport_attested,
+            )
             parent = os.path.dirname(os.path.abspath(dedupe_db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
             self._conn = sqlite3.connect(dedupe_db_path, timeout=5.0, isolation_level=None, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL;")
+            jm_row = self._conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            jm = str(jm_row[0]).lower() if jm_row else ""
+            if jm != "wal":
+                self._conn.close()
+                raise RuntimeError(f"SQLITE_WAL_UNSAFE: Failed to enable SQLite WAL journal_mode (got {jm!r})")
             self._conn.execute("PRAGMA synchronous=FULL;")
             self._conn.execute("PRAGMA busy_timeout=500;")
             self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                f"""
+                CREATE TABLE IF NOT EXISTS {self._t_deliveries} (
                     delivery_id TEXT PRIMARY KEY,
                     payload_sha256 TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    status TEXT NOT NULL DEFAULT 'DISPATCHED',
                     received_at_s INTEGER NOT NULL
                 )
                 """
@@ -167,11 +201,11 @@ class SignedWebhookWorker:
         elif budget_ledger is not None:
             with budget_ledger.atomic_tx() as tx:
                 tx.execute_raw(
-                    """
-                    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self._t_deliveries} (
                         delivery_id TEXT PRIMARY KEY,
                         payload_sha256 TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        status TEXT NOT NULL DEFAULT 'DISPATCHED',
                         received_at_s BIGINT NOT NULL
                     )
                     """
@@ -192,7 +226,7 @@ class SignedWebhookWorker:
         with self._lock:
             if self._conn is not None:
                 cur = self._conn.execute(
-                    "INSERT OR IGNORE INTO webhook_deliveries (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
+                    f"INSERT OR IGNORE INTO {self._t_deliveries} (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
                     (delivery_id, payload_sha256, now_s),
                 )
                 return cur.rowcount == 1
@@ -200,12 +234,12 @@ class SignedWebhookWorker:
             with self.budget_ledger.atomic_tx() as tx:
                 if tx.is_postgres:
                     cur = tx.execute_raw(
-                        "INSERT INTO webhook_deliveries (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?) ON CONFLICT (delivery_id) DO NOTHING",
+                        f"INSERT INTO {self._t_deliveries} (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?) ON CONFLICT (delivery_id) DO NOTHING",
                         (delivery_id, payload_sha256, now_s),
                     )
                 else:
                     cur = tx.execute_raw(
-                        "INSERT OR IGNORE INTO webhook_deliveries (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
+                        f"INSERT OR IGNORE INTO {self._t_deliveries} (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
                         (delivery_id, payload_sha256, now_s),
                     )
                 return cur.rowcount == 1
@@ -213,20 +247,20 @@ class SignedWebhookWorker:
     def _release_delivery_claim(self, delivery_id: str) -> None:
         with self._lock:
             if self._conn is not None:
-                self._conn.execute("DELETE FROM webhook_deliveries WHERE delivery_id = ?", (delivery_id,))
+                self._conn.execute(f"DELETE FROM {self._t_deliveries} WHERE delivery_id = ?", (delivery_id,))
                 return
             assert self.budget_ledger is not None
             with self.budget_ledger.atomic_tx() as tx:
-                tx.execute_raw("DELETE FROM webhook_deliveries WHERE delivery_id = ?", (delivery_id,))
+                tx.execute_raw(f"DELETE FROM {self._t_deliveries} WHERE delivery_id = ?", (delivery_id,))
 
     def _mark_delivery_status(self, delivery_id: str, status: str) -> None:
         with self._lock:
             if self._conn is not None:
-                self._conn.execute("UPDATE webhook_deliveries SET status = ? WHERE delivery_id = ?", (status, delivery_id))
+                self._conn.execute(f"UPDATE {self._t_deliveries} SET status = ? WHERE delivery_id = ?", (status, delivery_id))
                 return
             assert self.budget_ledger is not None
             with self.budget_ledger.atomic_tx() as tx:
-                tx.execute_raw("UPDATE webhook_deliveries SET status = ? WHERE delivery_id = ?", (status, delivery_id))
+                tx.execute_raw(f"UPDATE {self._t_deliveries} SET status = ? WHERE delivery_id = ?", (status, delivery_id))
 
     def process(
         self,
@@ -263,8 +297,22 @@ class SignedWebhookWorker:
             return WebhookProcessResult(False, status, err_code, err_reason, delivery_id=delivery_id)
 
         if self.killswitch_client is not None:
+            eff_ks = dict(killswitch_scopes) if killswitch_scopes is not None else {}
+            # Always merge mandatory bound scopes so callers cannot omit/override them
+            eff_ks["global"] = "all"
+            if operation is not None:
+                t_val = getattr(operation, "tenant_id", None)
+                tool_val = getattr(operation, "tool_name", None)
+                if t_val:
+                    eff_ks["tenant"] = str(t_val)
+                if tool_val:
+                    eff_ks["tool"] = str(tool_val)
+            if identity is not None:
+                p_val = getattr(identity, "principal_id", None)
+                if p_val:
+                    eff_ks["agent"] = str(p_val)
             ks_dec = self.killswitch_client.check(
-                dict(killswitch_scopes or {"global": "all"}),
+                eff_ks,
                 is_sensitive_or_mutating=True,
             )
             if not ks_dec.allowed:
@@ -272,11 +320,8 @@ class SignedWebhookWorker:
 
         try:
             body_text = body.decode("utf-8")
-            try:
-                from zeromcp_jcs import parse_json_strict
-                payload = parse_json_strict(body_text)
-            except ImportError:
-                payload = json.loads(body_text)
+            from zeromcp_jcs import parse_json_strict
+            payload = parse_json_strict(body_text)
         except Exception:
             return WebhookProcessResult(False, 400, "WEBHOOK_PAYLOAD_INVALID", "Invalid strict JSON payload", delivery_id=delivery_id)
         if not isinstance(payload, dict):
@@ -308,16 +353,16 @@ class SignedWebhookWorker:
         if self.budget_ledger is not None and budget_scopes and estimated_micro_usd > 0 and self._conn is None:
             # Single atomic TX: delivery claim + budget reserve + mark_dispatched (zero split-TX window)
             try:
-                now_ms = self.budget_ledger._now_ms()
                 with self.budget_ledger.atomic_tx() as tx:
+                    now_ms = self.budget_ledger._now_ms()
                     if tx.is_postgres:
                         cur = tx.execute_raw(
-                            "INSERT INTO webhook_deliveries (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?) ON CONFLICT (delivery_id) DO NOTHING",
+                            f"INSERT INTO {self._t_deliveries} (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?) ON CONFLICT (delivery_id) DO NOTHING",
                             (delivery_id, payload_sha, now_s),
                         )
                     else:
                         cur = tx.execute_raw(
-                            "INSERT OR IGNORE INTO webhook_deliveries (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
+                            f"INSERT OR IGNORE INTO {self._t_deliveries} (delivery_id, payload_sha256, status, received_at_s) VALUES (?, ?, 'DISPATCHED', ?)",
                             (delivery_id, payload_sha, now_s),
                         )
                     if cur.rowcount != 1:
@@ -333,7 +378,7 @@ class SignedWebhookWorker:
                     res = self.budget_ledger._mark_dispatched_in_tx(
                         tx, res.reservation_id,
                         audit_intent={"delivery_id": delivery_id, "payload_sha256": payload_sha},
-                        now_ms=now_ms,
+                        now_ms=None,
                     )
             except Exception as exc:
                 code = getattr(exc, "code", "BUDGET_EXCEEDED")
@@ -344,8 +389,10 @@ class SignedWebhookWorker:
                     False, 409, "WEBHOOK_REPLAYED", f"Duplicate delivery_id {delivery_id!r}", delivery_id=delivery_id
                 )
             if self.budget_ledger is not None and budget_scopes and estimated_micro_usd > 0:
+                import uuid as _uuid
                 try:
-                    res = self.budget_ledger.reserve(budget_scopes, estimated_micro_usd, idempotency_key=f"wh:{delivery_id}")
+                    attempt_key = f"wh:{delivery_id}:{_uuid.uuid4().hex[:12]}"
+                    res = self.budget_ledger.reserve(budget_scopes, estimated_micro_usd, idempotency_key=attempt_key)
                     res = self.budget_ledger.mark_dispatched(
                         res.reservation_id,
                         audit_intent={"delivery_id": delivery_id, "payload_sha256": payload_sha},
@@ -363,7 +410,10 @@ class SignedWebhookWorker:
         try:
             handler_out = handler(payload)
         except Exception:
-            self._mark_delivery_status(delivery_id, "UNKNOWN_OUTCOME")
+            try:
+                self._mark_delivery_status(delivery_id, "UNKNOWN_OUTCOME")
+            except Exception:
+                pass
             if res is not None and self.budget_ledger is not None:
                 try:
                     self.budget_ledger.mark_unknown_outcome(res.reservation_id, reason="webhook_handler_error")
@@ -373,22 +423,41 @@ class SignedWebhookWorker:
 
         if res is not None and self.budget_ledger is not None:
             try:
-                actual = estimated_micro_usd
                 if actual_micro_usd_fn is not None:
                     raw_actual = actual_micro_usd_fn(handler_out)
                     if type(raw_actual) is not int or raw_actual < 0 or raw_actual > INT64_MAX:
                         raise ValueError("Invalid actual_micro_usd")
                     actual = raw_actual
-                self.budget_ledger.settle(res.reservation_id, actual)
+                    self.budget_ledger.settle(res.reservation_id, actual)
+                elif self.fixed_cost_handler or self.deployment_profile == "Solo/Local":
+                    self.budget_ledger.settle(res.reservation_id, estimated_micro_usd)
+                else:
+                    # Variable-cost Enterprise handler with no actual_micro_usd_fn: preserve liability
+                    self.budget_ledger.mark_unknown_outcome(res.reservation_id, reason="actual_cost_missing")
+                    try:
+                        self._mark_delivery_status(delivery_id, "UNKNOWN_OUTCOME")
+                    except Exception:
+                        pass
+                    return WebhookProcessResult(
+                        False, 202, "BUDGET_UNKNOWN_OUTCOME",
+                        "Handler completed without authoritative actual cost; liability retained",
+                        delivery_id=delivery_id, handler_result=handler_out,
+                    )
             except Exception:
-                self._mark_delivery_status(delivery_id, "UNKNOWN_OUTCOME")
+                try:
+                    self._mark_delivery_status(delivery_id, "UNKNOWN_OUTCOME")
+                except Exception:
+                    pass
                 try:
                     self.budget_ledger.mark_unknown_outcome(res.reservation_id, reason="settlement_failed")
                 except Exception:
                     pass
                 return WebhookProcessResult(False, 500, "BUDGET_SETTLEMENT_ERROR", "Post-dispatch settlement failed", delivery_id=delivery_id)
 
-        self._mark_delivery_status(delivery_id, "COMPLETED")
+        try:
+            self._mark_delivery_status(delivery_id, "COMPLETED")
+        except Exception:
+            pass
         return WebhookProcessResult(
             True, 200, None, "Webhook processed", delivery_id=delivery_id, handler_result=handler_out
         )

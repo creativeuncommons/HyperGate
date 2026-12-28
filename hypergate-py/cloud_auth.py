@@ -351,6 +351,51 @@ def _default_token_poster(url: str, body: bytes, headers: Mapping[str, str], tim
         return int(resp.status), resp.read(65536)
 
 
+class AWSCredentialsProvider:
+    """
+    Thread-safe refreshable AWS credential provider supporting static env/STS keys
+    or a custom refresh callback (e.g., IRSA / EKS Pod Identity / EC2 IMDSv2).
+    """
+
+    def __init__(
+        self,
+        *,
+        refresh_fn: Optional[Callable[[], Tuple[str, str, Optional[str], float]]] = None,
+        refresh_margin_s: float = 120.0,
+        clock: Optional[Callable[[], float]] = None,
+    ):
+        self._lock = threading.Lock()
+        self._refresh_fn = refresh_fn
+        self._refresh_margin_s = float(refresh_margin_s)
+        self._clock = clock or time.time
+        self._cached: Optional[Tuple[str, str, Optional[str]]] = None
+        self._expires_at: float = 0.0
+
+    def get_credentials(self) -> Tuple[str, str, Optional[str]]:
+        now = self._clock()
+        with self._lock:
+            if self._cached is not None and now < (self._expires_at - self._refresh_margin_s):
+                return self._cached
+            if self._refresh_fn is not None:
+                ak, sk, tok, exp = self._refresh_fn()
+                if not ak or not sk:
+                    raise CloudAuthError("AWS_AUTH_MISSING", "refresh_fn returned empty AWS credentials")
+                self._cached = (str(ak), str(sk), str(tok) if tok else None)
+                self._expires_at = float(exp)
+                return self._cached
+            ak = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+            sk = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+            tok = os.environ.get("AWS_SESSION_TOKEN", "").strip() or None
+            if not ak or not sk:
+                raise CloudAuthError("AWS_AUTH_MISSING", "Missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY")
+            return ak, sk, tok
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cached = None
+            self._expires_at = 0.0
+
+
 class VertexOAuthTokenProvider:
     """
     Thread-safe cached Google Vertex AI OAuth2 token provider supporting:
@@ -372,6 +417,7 @@ class VertexOAuthTokenProvider:
         metadata_url: str = _DEFAULT_METADATA_TOKEN_URL,
         metadata_fetcher: Optional[Callable[[str, Mapping[str, str], float], Tuple[int, bytes]]] = None,
         token_poster: Optional[Callable[[str, bytes, Mapping[str, str], float], Tuple[int, bytes]]] = None,
+        egress_adapter: Optional[Any] = None,
         refresh_margin_s: float = 120.0,
         timeout_s: float = 10.0,
         clock: Optional[Callable[[], float]] = None,
@@ -385,7 +431,16 @@ class VertexOAuthTokenProvider:
         self._use_metadata = use_metadata_server
         self._metadata_url = metadata_url
         self._metadata_fetcher = metadata_fetcher or _default_metadata_fetcher
-        self._token_poster = token_poster or _default_token_poster
+        self._egress_adapter = egress_adapter
+        if token_poster is not None:
+            self._token_poster = token_poster
+        elif egress_adapter is not None:
+            def _pinned_post(url: str, body: bytes, headers: Mapping[str, str], _timeout_s: float) -> Tuple[int, bytes]:
+                resp = egress_adapter.request("POST", url, headers=dict(headers), body=body)
+                return int(resp.status), bytes(resp.body)
+            self._token_poster = _pinned_post
+        else:
+            self._token_poster = _default_token_poster
         self._refresh_margin_s = float(refresh_margin_s)
         self._timeout_s = float(timeout_s)
         self._clock = clock or time.time

@@ -302,6 +302,7 @@ class PostgresBudgetBackend:
         table_prefix: str = "zs_budget_",
         paramstyle: str = "%s",
         pool_max_size: int = 32,
+        acquire_timeout_s: float = 10.0,
     ):
         import queue as _q
         self.conn_factory = conn_factory
@@ -309,50 +310,99 @@ class PostgresBudgetBackend:
         if paramstyle not in ("%s", "?"):
             raise ValueError(f"Unsupported paramstyle: {paramstyle!r}")
         self.paramstyle = paramstyle
+        max_pool = max(1, int(pool_max_size))
+        self._pool_max_size = max_pool
+        self._acquire_timeout_s = float(acquire_timeout_s)
+        self._sem = threading.BoundedSemaphore(max_pool)
         self._lock = threading.RLock()
+        self._stats_lock = threading.Lock()
+        self._active_conns = 0
+        self._peak_active_conns = 0
+        self._total_acquire_wait_ms = 0.0
+        self._total_acquires = 0
+        self._pool_timeouts = 0
         self._local = threading.local()
-        self._pool: "_q.LifoQueue[Any]" = _q.LifoQueue(maxsize=max(1, int(pool_max_size)))
+        self._pool: "_q.LifoQueue[Any]" = _q.LifoQueue(maxsize=max_pool)
         self._t_scopes = f"{self.table_prefix}scopes"
         self._t_res = f"{self.table_prefix}reservations"
         self._t_nonces = f"{self.table_prefix}nonces"
         self._t_audit = f"{self.table_prefix}audit_intents"
         self.init_schema()
 
+    def get_pool_stats(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            avg_wait = (self._total_acquire_wait_ms / self._total_acquires) if self._total_acquires else 0.0
+            return {
+                "pool_max_size": self._pool_max_size,
+                "active_connections": self._active_conns,
+                "peak_active_connections": self._peak_active_conns,
+                "idle_connections": self._pool.qsize(),
+                "total_acquires": self._total_acquires,
+                "total_wait_ms": round(self._total_acquire_wait_ms, 3),
+                "avg_wait_ms": round(avg_wait, 4),
+                "pool_timeouts": self._pool_timeouts,
+            }
+
     def _p(self, sql: str) -> str:
         return sql.replace("?", self.paramstyle) if self.paramstyle != "?" else sql
 
     def _acquire_conn(self) -> Any:
         import queue as _q
+        t0 = time.monotonic()
+        if not self._sem.acquire(timeout=self._acquire_timeout_s):
+            with self._stats_lock:
+                self._pool_timeouts += 1
+            raise BudgetError("POOL_TIMEOUT", f"PostgreSQL pool exhausted (max={self._pool_max_size}, timeout={self._acquire_timeout_s}s)")
+        wait_ms = (time.monotonic() - t0) * 1000.0
         conn = None
-        while True:
-            try:
-                cand = self._pool.get_nowait()
-            except _q.Empty:
+        try:
+            while True:
+                try:
+                    cand = self._pool.get_nowait()
+                except _q.Empty:
+                    break
+                if getattr(cand, "closed", False):
+                    continue
+                conn = cand
                 break
-            if getattr(cand, "closed", False):
-                continue
-            conn = cand
-            break
-        if conn is None:
-            conn = self.conn_factory()
-            if getattr(conn, "autocommit", False) is True:
-                conn.autocommit = False
+            if conn is None:
+                conn = self.conn_factory()
+                if getattr(conn, "autocommit", False) is True:
+                    conn.autocommit = False
+        except BaseException:
+            self._sem.release()
+            raise
+        with self._stats_lock:
+            self._active_conns += 1
+            if self._active_conns > self._peak_active_conns:
+                self._peak_active_conns = self._active_conns
+            self._total_acquires += 1
+            self._total_acquire_wait_ms += wait_ms
         return conn
 
     def _release_conn(self, conn: Any, *, broken: bool = False) -> None:
         import queue as _q
-        if broken or getattr(conn, "closed", False):
-            try:
-                conn.close()
-            except Exception:
-                pass
-            return
         try:
-            self._pool.put_nowait(conn)
-        except _q.Full:
+            if broken or getattr(conn, "closed", False):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
             try:
-                conn.close()
-            except Exception:
+                self._pool.put_nowait(conn)
+            except _q.Full:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        finally:
+            with self._stats_lock:
+                if self._active_conns > 0:
+                    self._active_conns -= 1
+            try:
+                self._sem.release()
+            except ValueError:
                 pass
 
     def _get_conn(self) -> Any:

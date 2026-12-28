@@ -199,7 +199,10 @@ _FORBIDDEN_INBOUND_HEADERS = frozenset({"cookie", "proxy-authorization", "proxy-
 _ALLOWED_RESPONSE_HEADER_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-")
 _ALLOWED_RESPONSE_HEADERS = frozenset({"x-request-id", "request-id", "retry-after"})
 
-_ALLOWED_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+_ALLOWED_AUTH_HEADERS = frozenset({
+    "authorization", "x-api-key", "api-key",
+    "x-amz-date", "x-amz-security-token", "x-amz-content-sha256", "x-amz-target",
+})
 _OPENAI_TOOL_KEYS = frozenset({"type", "function"})
 _OPENAI_TOOL_DEF_FN_KEYS = frozenset({"name", "description", "parameters", "strict"})
 _OPENAI_TC_FN_KEYS = frozenset({"name"})
@@ -1016,6 +1019,8 @@ class GatewayV2Dispatcher:
         identity_disclosure_authorizer: Optional[Callable[[Optional[IdentityContext], str, str, str], bool]] = None,
         reserve_attempt_fn: Optional[Callable[[int, str, Optional[IdentityContext]], bool]] = None,
         stream_accounting_hooks: Optional[Mapping[str, Callable[..., Any]]] = None,
+        request_accounting_hooks: Optional[Mapping[str, Callable[..., Any]]] = None,
+        model_alias_resolver: Optional[Callable[[str], str]] = None,
         max_raw_stream_events: int = 20_000,
         max_raw_stream_bytes: int = 8 * 1024 * 1024,
         max_single_event_bytes: int = 512 * 1024,
@@ -1070,6 +1075,8 @@ class GatewayV2Dispatcher:
         self.identity_disclosure_authorizer = identity_disclosure_authorizer
         self.reserve_attempt_fn = reserve_attempt_fn
         self.stream_accounting_hooks = dict(stream_accounting_hooks) if stream_accounting_hooks is not None else None
+        self.request_accounting_hooks = dict(request_accounting_hooks) if request_accounting_hooks is not None else None
+        self.model_alias_resolver = model_alias_resolver
         self.max_raw_stream_events = int(max_raw_stream_events)
         self.max_raw_stream_bytes = int(max_raw_stream_bytes)
         self.max_single_event_bytes = int(max_single_event_bytes)
@@ -1238,7 +1245,9 @@ class GatewayV2Dispatcher:
                 elif protocol in ("azure_openai", "bedrock", "vertex"):
                     if type(payload) is not dict:
                         raise GatewayValidationError(400, "REQUEST_INVALID", f"{protocol} payload must be a dict")
-                    validated_body = dict(payload)
+                    validated_body = _detach_dict(payload)
+                    if protocol == "azure_openai":
+                        validated_body["store"] = False
                     is_stream = (
                         payload.get("stream") is True
                         or norm_path.endswith("/converse-stream")
@@ -1282,9 +1291,15 @@ class GatewayV2Dispatcher:
                 s_acct = self._resolve_route_account(s_route, s_att.account_or_project)
                 if s_acct is None:
                     return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
+                raw_model_s = validated_body.get("model")
+                eval_model_s = (
+                    self.model_alias_resolver(raw_model_s)
+                    if (self.model_alias_resolver is not None and isinstance(raw_model_s, str))
+                    else raw_model_s
+                )
                 s_ret = self.retention_policy.evaluate(
                     s_route, requested_features=features, now_ms=now_ms_s,
-                    account_or_project=s_acct, model=validated_body["model"],
+                    account_or_project=s_acct, model=eval_model_s,
                 )
                 if not s_ret.allowed:
                     return self._err(403, s_ret.error_code or "RETENTION_POLICY_DENIED", s_ret.reason)
@@ -1458,8 +1473,8 @@ class GatewayV2Dispatcher:
 
             if self.masker is None and not self.allow_unmasked:
                 return self._err(503, "MASKER_REQUIRED", "ThreeRepMasker is required unless allow_unmasked=True")
-            if self.reserve_attempt_fn is None and not self.allow_unbudgeted:
-                return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn is required unless allow_unbudgeted=True")
+            if self.reserve_attempt_fn is None and self.request_accounting_hooks is None and not self.allow_unbudgeted:
+                return self._err(503, "BUDGET_RESERVATION_REQUIRED", "reserve_attempt_fn or request_accounting_hooks is required unless allow_unbudgeted=True")
 
             now_ms = self._read_clock_ms()
             if now_ms is None:
@@ -1478,12 +1493,18 @@ class GatewayV2Dispatcher:
             if primary_acct is None:
                 return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
 
+            raw_model_p = validated_body.get("model")
+            eval_model_p = (
+                self.model_alias_resolver(raw_model_p)
+                if (self.model_alias_resolver is not None and isinstance(raw_model_p, str))
+                else raw_model_p
+            )
             primary_ret = self.retention_policy.evaluate(
                 primary_route,
                 requested_features=features,
                 now_ms=now_ms,
                 account_or_project=primary_acct,
-                model=validated_body["model"],
+                model=eval_model_p,
             )
             if not primary_ret.allowed:
                 return self._err(403, primary_ret.error_code or "RETENTION_POLICY_DENIED", primary_ret.reason)
@@ -1521,12 +1542,29 @@ class GatewayV2Dispatcher:
                     requested_features=features,
                     now_ms=attempt_now_ms,
                     account_or_project=attempt_acct,
-                    model=validated_body["model"],
+                    model=eval_model_p,
                 )
                 if not rdec.allowed:
                     last_error = rdec.reason
                     continue
-                if self.reserve_attempt_fn is not None:
+                req_res_token = None
+                req_hooks = self.request_accounting_hooks
+                if req_hooks is not None:
+                    try:
+                        req_res_token = req_hooks["reserve"](validated_body, route_id, identity)
+                    except Exception:
+                        req_res_token = None
+                    if not req_res_token:
+                        return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for route {route_id!r}", attempts=attempts)
+                    try:
+                        req_hooks["dispatch"](req_res_token, route_id, identity)
+                    except Exception:
+                        try:
+                            req_hooks["release"](req_res_token)
+                        except Exception:
+                            pass
+                        return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for route {route_id!r}", attempts=attempts)
+                elif self.reserve_attempt_fn is not None:
                     try:
                         ok_budget = self.reserve_attempt_fn(attempts, route_id, identity) is True
                     except Exception:
@@ -1536,7 +1574,7 @@ class GatewayV2Dispatcher:
 
                 attempt_body = _detach_dict(masked_body)
                 attempt_body["model"] = att.model
-                if protocol == "openai":
+                if protocol in ("openai", "azure_openai"):
                     attempt_body["store"] = False
                 outbound_recorded.append(attempt_body)
                 attempts += 1
@@ -1547,12 +1585,30 @@ class GatewayV2Dispatcher:
                     else:
                         up_res = self.upstream_transport(route_id, protocol, attempt_body, safe_headers)  # type: ignore[misc]
                 except (EgressRedirectError, EgressError) as exc:
+                    if req_hooks is not None and req_res_token is not None:
+                        try:
+                            if exc.code in _EGRESS_502_CODES:
+                                req_hooks["mark_unknown_outcome"](req_res_token, exc.code)
+                            else:
+                                req_hooks["release"](req_res_token)
+                        except Exception:
+                            pass
                     status_code = 502 if exc.code in _EGRESS_502_CODES else 403
                     return self._err(status_code, exc.code, exc.message, attempts=attempts)
                 except Exception as exc:
+                    if req_hooks is not None and req_res_token is not None:
+                        try:
+                            req_hooks["mark_unknown_outcome"](req_res_token, str(exc)[:160])
+                        except Exception:
+                            pass
                     return self._err(502, "UPSTREAM_ERROR", str(exc), attempts=attempts)
 
                 if up_res.error is None and 200 <= up_res.status < 300:
+                    if req_hooks is not None and req_res_token is not None:
+                        try:
+                            req_hooks["settle"](req_res_token, up_res.body or {}, route_id)
+                        except Exception:
+                            pass
                     resp_body = up_res.body or {}
                     if self.masker is not None:
                         try:
@@ -1587,6 +1643,14 @@ class GatewayV2Dispatcher:
                     )
 
                 last_error = up_res.error or f"Upstream returned HTTP {up_res.status}"
+                if req_hooks is not None and req_res_token is not None:
+                    try:
+                        if up_res.first_byte_received and up_res.status >= 500:
+                            req_hooks["mark_unknown_outcome"](req_res_token, last_error[:160])
+                        else:
+                            req_hooks["release"](req_res_token)
+                    except Exception:
+                        pass
                 if up_res.first_byte_received:
                     return self._err(
                         up_res.status if up_res.status >= 400 else 502,
@@ -1694,9 +1758,15 @@ class GatewayV2Dispatcher:
             if s_acct is None:
                 _purge_vault()
                 return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
+            raw_model_os = validated_body.get("model")
+            eval_model_os = (
+                self.model_alias_resolver(raw_model_os)
+                if (self.model_alias_resolver is not None and isinstance(raw_model_os, str))
+                else raw_model_os
+            )
             s_ret = self.retention_policy.evaluate(
                 s_route, requested_features=features, now_ms=now_ms_s,
-                account_or_project=s_acct, model=validated_body.get("model"),
+                account_or_project=s_acct, model=eval_model_os,
             )
             if not s_ret.allowed:
                 _purge_vault()
@@ -2407,7 +2477,7 @@ def parse_sse_byte_stream(
     Skips comments and empty keepalives, merges multi-line `data:` fields, stops cleanly
     on OpenAI `data: [DONE]`, and fails closed on size/event limits or malformed JSON.
     """
-    if protocol not in ("openai", "anthropic"):
+    if protocol not in ("openai", "anthropic", "azure_openai", "vertex"):
         raise ValueError(f"Unsupported SSE protocol: {protocol!r}")
     decoder = __import__("codecs").getincrementaldecoder("utf-8")("strict")
     buf = ""
@@ -2426,7 +2496,7 @@ def parse_sse_byte_stream(
         ev_type = cur_event
         cur_event = None
         data_lines = []
-        if protocol == "openai" and payload_str.strip() == "[DONE]":
+        if protocol in ("openai", "azure_openai") and payload_str.strip() == "[DONE]":
             done = True
             return None
         try:
@@ -2563,7 +2633,7 @@ def make_pinned_sse_stream_transport(
                         _chained(), max_events=max_events, max_bytes=max_bytes
                     )
                 else:
-                    sse_proto = "anthropic" if protocol == "anthropic" else "openai"
+                    sse_proto = protocol if protocol in ("anthropic", "vertex", "azure_openai") else "openai"
                     yield from parse_sse_byte_stream(
                         _chained(),
                         protocol=sse_proto,

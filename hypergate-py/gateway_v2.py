@@ -2221,9 +2221,12 @@ class _BoundedThreadingMixin(socketserver.ThreadingMixIn):
             sem.release()
 
 
-class _UnixThreadingHTTPServer(_BoundedThreadingMixin, socketserver.UnixStreamServer):
-    def finish_request(self, request: Any, client_address: Any) -> None:
-        self.RequestHandlerClass(request, ("uds", 0), self)
+if hasattr(socketserver, "UnixStreamServer"):
+    class _UnixThreadingHTTPServer(_BoundedThreadingMixin, socketserver.UnixStreamServer):
+        def finish_request(self, request: Any, client_address: Any) -> None:
+            self.RequestHandlerClass(request, ("uds", 0), self)
+else:
+    _UnixThreadingHTTPServer = None  # type: ignore[misc,assignment]
 
 
 class _LoopbackIPv4ThreadingHTTPServer(_BoundedThreadingMixin, ThreadingHTTPServer):

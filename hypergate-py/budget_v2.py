@@ -436,6 +436,29 @@ class PostgresBudgetBackend:
     def init_schema(self) -> None:
         conn = self._get_conn()
         cur = conn.cursor()
+        # Allow least-privilege DML-only runtime roles (without CREATE on schema `public`)
+        # when tables are pre-created by a migration/admin role (e.g. init-app-role.sql).
+        required = (self._t_scopes, self._t_res, self._t_nonces, self._t_audit)
+        try:
+            placeholders = ", ".join([self.paramstyle] * len(required))
+            cur.execute(
+                f"SELECT table_name FROM information_schema.tables "
+                f"WHERE table_schema = current_schema() AND table_name IN ({placeholders})",
+                required,
+            )
+            existing = {str(r[0]) for r in cur.fetchall()}
+            if all(t in existing for t in required):
+                conn.commit()
+                cur.close()
+                self._release_conn(conn)
+                self._local.conn = None
+                self._local.tx_depth = 0
+                return
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         cur.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {self._t_scopes} (

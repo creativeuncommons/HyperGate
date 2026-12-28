@@ -783,6 +783,87 @@ def _mask_schema_annotations(schema: Any, mask_str: Callable[[str], str], masker
     return schema
 
 
+def validate_openai_responses_request(payload: Any) -> Tuple[Dict[str, Any], FrozenSet[str]]:
+    """Strict Zero-Data-Retention / SSRF validation for `/v1/responses` payloads."""
+    if type(payload) is not dict:
+        raise GatewayValidationError(400, "REQUEST_INVALID", "Responses payload must be a dict")
+    if payload.get("store") is True:
+        raise GatewayValidationError(
+            403,
+            "RETENTION_STORE_FORBIDDEN",
+            "openai_responses requests must not set store=true under Zero-Data-Retention",
+        )
+    if payload.get("previous_response_id"):
+        raise GatewayValidationError(
+            403,
+            "RETENTION_STATEFUL_FORBIDDEN",
+            "openai_responses requests must not set previous_response_id under Zero-Data-Retention",
+        )
+    if payload.get("background") is True:
+        raise GatewayValidationError(
+            403,
+            "RETENTION_BACKGROUND_FORBIDDEN",
+            "openai_responses requests must not set background=true under Zero-Data-Retention",
+        )
+    _FORBIDDEN_SERVER_TOOLS = {
+        "web_search",
+        "web_search_preview",
+        "code_interpreter",
+        "file_search",
+        "computer_use_preview",
+        "mcp",
+    }
+    tools = payload.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict):
+                tt = str(tool.get("type") or "").strip().lower()
+                if tt in _FORBIDDEN_SERVER_TOOLS:
+                    raise GatewayValidationError(
+                        403,
+                        "SERVER_SIDE_TOOL_FORBIDDEN",
+                        f"Server-side hosted tool {tt!r} is forbidden on Zero-Data-Retention gateway routes",
+                    )
+
+    def _scan_refs(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if obj.get("file_id"):
+                raise GatewayValidationError(403, "REMOTE_FILE_FORBIDDEN", "file_id references are forbidden under ZDR")
+            for k in ("image_url", "file_url"):
+                v = obj.get(k)
+                url_val = v.get("url") if isinstance(v, dict) else v
+                if isinstance(url_val, str) and url_val.lower().startswith(("http://", "https://")):
+                    raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", f"Remote {k} fetch forbidden under SSRF/ZDR policy")
+            for val in obj.values():
+                _scan_refs(val)
+        elif isinstance(obj, list):
+            for item in obj:
+                _scan_refs(item)
+
+    _scan_refs(payload.get("input"))
+    out = _detach_dict(payload)
+    out["store"] = False
+    feats = {"responses"}
+    if payload.get("stream") is True:
+        feats.add("streaming")
+    if isinstance(tools, list) and tools:
+        feats.add("tools")
+    return out, frozenset(feats)
+
+
+def _invoke_route_selector(
+    route_selector: Callable[..., str],
+    protocol: str,
+    body: Dict[str, Any],
+    norm_path: str,
+) -> str:
+    """Calls 3-arg route_selector(protocol, body, norm_path) with 2-arg fallback for custom callers."""
+    try:
+        return route_selector(protocol, body, norm_path)
+    except TypeError:
+        return route_selector(protocol, body)
+
+
 def mask_provider_request(
     body: Dict[str, Any],
     protocol: str,
@@ -803,18 +884,32 @@ def mask_provider_request(
             raise GatewayValidationError(400, "MASKING_FAILED", str(exc)) from exc
 
     if protocol in ("openai_responses", "azure_openai", "bedrock", "vertex"):
-        if type(out.get("instructions")) is str:
-            out["instructions"] = _mask_str(out["instructions"])
-        if "input" in out:
-            out["input"] = _mask_json_strings_iterative(out["input"], _mask_str, masker)
-        if "messages" in out and type(out["messages"]) is list:
-            out["messages"] = _mask_json_strings_iterative(out["messages"], _mask_str, masker)
-        if "contents" in out and type(out["contents"]) is list:
-            out["contents"] = _mask_json_strings_iterative(out["contents"], _mask_str, masker)
-        if "system" in out:
-            out["system"] = _mask_json_strings_iterative(out["system"], _mask_str, masker)
-        if "systemInstruction" in out:
-            out["systemInstruction"] = _mask_json_strings_iterative(out["systemInstruction"], _mask_str, masker)
+        for k in (
+            "instructions",
+            "user",
+            "stop",
+            "stopSequences",
+            "input",
+            "messages",
+            "contents",
+            "system",
+            "systemInstruction",
+            "metadata",
+            "response_format",
+            "text",
+            "tools",
+            "toolConfig",
+            "generationConfig",
+            "inferenceConfig",
+            "additionalModelRequestFields",
+        ):
+            if k not in out:
+                continue
+            val = out[k]
+            if type(val) is str:
+                out[k] = _mask_str(val)
+            elif val is not None:
+                out[k] = _mask_json_strings_iterative(val, _mask_str, masker)
         return out
 
     if protocol == "openai":
@@ -1238,16 +1333,53 @@ class GatewayV2Dispatcher:
                 )
         if self.guard_engine is not None:
             sid = str(getattr(identity, "jti", None) or getattr(identity, "principal_id", None) or "gateway")
+
+            def _eval_tool(tname: Any, targs: Any, label: str = "tool") -> Optional[GatewayResponse]:
+                name_s = str(tname or "")
+                if not name_s:
+                    return None
+                if isinstance(targs, str):
+                    try:
+                        parsed_args = json.loads(targs)
+                    except Exception:
+                        parsed_args = {"raw": targs}
+                elif isinstance(targs, dict):
+                    parsed_args = targs
+                else:
+                    parsed_args = {}
+                v = self.guard_engine.evaluate_tool_call(name_s, parsed_args if isinstance(parsed_args, dict) else {}, session_id=sid)
+                if not getattr(v, "allowed", True):
+                    return self._err(403, "POLICY_DENIED", f"ZeroGuard denied {label} {name_s!r}: {getattr(v, 'message', '')}")
+                return None
+
+            # OpenAI / Azure / Anthropic / Responses top-level `tools` & Vertex `functionDeclarations`
             for tool in (validated_body.get("tools") or []):
                 if not isinstance(tool, dict):
                     continue
-                fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-                tname = str(fn.get("name") or "")
-                if not tname:
+                if isinstance(tool.get("functionDeclarations"), list):
+                    for fd in tool["functionDeclarations"]:
+                        if isinstance(fd, dict):
+                            err = _eval_tool(fd.get("name"), fd.get("parameters"), "functionDeclaration")
+                            if err is not None:
+                                return err
                     continue
-                v = self.guard_engine.evaluate_tool_call(tname, fn.get("parameters") or {}, session_id=sid)
-                if not getattr(v, "allowed", True):
-                    return self._err(403, "POLICY_DENIED", f"ZeroGuard denied tool {tname!r}: {getattr(v, 'message', '')}")
+                fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                targs = fn.get("parameters") or fn.get("input_schema") or {}
+                err = _eval_tool(fn.get("name"), targs, "tool")
+                if err is not None:
+                    return err
+
+            # Bedrock `toolConfig.tools[].toolSpec`
+            tc_obj = validated_body.get("toolConfig")
+            if isinstance(tc_obj, dict):
+                for bt in (tc_obj.get("tools") or []):
+                    if isinstance(bt, dict) and isinstance(bt.get("toolSpec"), dict):
+                        ts = bt["toolSpec"]
+                        err = _eval_tool(ts.get("name"), ts.get("inputSchema"), "toolSpec")
+                        if err is not None:
+                            return err
+
+            # OpenAI/Azure `messages[].tool_calls`, Anthropic `tool_use`, Bedrock `toolUse`
             for msg in (validated_body.get("messages") or []):
                 if not isinstance(msg, dict):
                     continue
@@ -1255,18 +1387,43 @@ class GatewayV2Dispatcher:
                     if not isinstance(tc, dict):
                         continue
                     fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                    tname = str(fn.get("name") or "")
-                    if not tname:
-                        continue
-                    targs = fn.get("arguments")
-                    if isinstance(targs, str):
-                        try:
-                            targs = json.loads(targs)
-                        except Exception:
-                            targs = {"raw": targs}
-                    v = self.guard_engine.evaluate_tool_call(tname, targs if isinstance(targs, dict) else {}, session_id=sid)
-                    if not getattr(v, "allowed", True):
-                        return self._err(403, "POLICY_DENIED", f"ZeroGuard denied tool_call {tname!r}: {getattr(v, 'message', '')}")
+                    err = _eval_tool(fn.get("name"), fn.get("arguments"), "tool_call")
+                    if err is not None:
+                        return err
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for blk in content:
+                        if not isinstance(blk, dict):
+                            continue
+                        if blk.get("type") == "tool_use":
+                            err = _eval_tool(blk.get("name"), blk.get("input"), "tool_use")
+                            if err is not None:
+                                return err
+                        if isinstance(blk.get("toolUse"), dict):
+                            tu = blk["toolUse"]
+                            err = _eval_tool(tu.get("name"), tu.get("input"), "toolUse")
+                            if err is not None:
+                                return err
+
+            # Vertex AI `contents[].parts[].functionCall`
+            for c_item in (validated_body.get("contents") or []):
+                if not isinstance(c_item, dict):
+                    continue
+                for part in (c_item.get("parts") or []):
+                    if isinstance(part, dict) and isinstance(part.get("functionCall"), dict):
+                        fc = part["functionCall"]
+                        err = _eval_tool(fc.get("name"), fc.get("args"), "functionCall")
+                        if err is not None:
+                            return err
+
+            # OpenAI Responses `input[]` items with `type == "function_call"`
+            inp_items = validated_body.get("input")
+            if isinstance(inp_items, list):
+                for item in inp_items:
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        err = _eval_tool(item.get("name"), item.get("arguments"), "function_call")
+                        if err is not None:
+                            return err
         return None
 
     def _build_stream_unmasker(self, protocol: str, vault_trace_id: str, identity: Optional[IdentityContext]) -> Any:
@@ -1428,21 +1585,17 @@ class GatewayV2Dispatcher:
                 if protocol == "openai":
                     validated_body, features = validate_openai_chat_request(payload, headers=req_headers)
                 elif protocol == "openai_responses":
-                    if type(payload) is not dict:
-                        raise GatewayValidationError(400, "REQUEST_INVALID", "Responses payload must be a dict")
-                    if payload.get("store") is True:
-                        raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "openai_responses requests must not set store=true under Zero-Data-Retention")
-                    validated_body = _detach_dict(payload)
+                    validated_body, features = validate_openai_responses_request(payload)
+                elif protocol == "azure_openai":
+                    if type(payload) is dict and payload.get("store") is True:
+                        raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "azure_openai requests must not set store=true under Zero-Data-Retention")
+                    validated_body, base_feats = validate_openai_chat_request(payload, headers=req_headers)
                     validated_body["store"] = False
-                    features = frozenset({"responses"} | ({"streaming"} if payload.get("stream") is True else set()))
-                elif protocol in ("azure_openai", "bedrock", "vertex"):
+                    features = frozenset((set(base_feats) - {"chat_completions"}) | {"azure_openai"})
+                elif protocol in ("bedrock", "vertex"):
                     if type(payload) is not dict:
                         raise GatewayValidationError(400, "REQUEST_INVALID", f"{protocol} payload must be a dict")
-                    if protocol == "azure_openai" and payload.get("store") is True:
-                        raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "azure_openai requests must not set store=true under Zero-Data-Retention")
                     validated_body = _detach_dict(payload)
-                    if protocol == "azure_openai":
-                        validated_body["store"] = False
                     is_stream = (
                         payload.get("stream") is True
                         or norm_path.endswith("/converse-stream")
@@ -1483,7 +1636,7 @@ class GatewayV2Dispatcher:
                     return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms is required")
                 if self.route_selector is None:
                     return self._err(403, "RETENTION_POLICY_DENIED", "No route_selector configured")
-                s_route = self.route_selector(protocol, validated_body)
+                s_route = _invoke_route_selector(self.route_selector, protocol, validated_body, norm_path)
                 s_att = self.retention_policy.get(s_route)
                 if s_att is None or s_att.protocol != protocol:
                     return self._err(403, "RETENTION_POLICY_DENIED", f"Unknown or mismatched route {s_route!r}")
@@ -1522,7 +1675,8 @@ class GatewayV2Dispatcher:
                     s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
                 except GatewayValidationError as exc:
                     return self._err(exc.status, exc.code, exc.message)
-                s_masked["model"] = s_att.model
+                if protocol in ("openai", "openai_responses", "azure_openai", "anthropic") or "model" in s_masked:
+                    s_masked["model"] = s_att.model
                 if protocol in ("openai", "openai_responses", "azure_openai"):
                     s_masked["store"] = False
 
@@ -1672,7 +1826,7 @@ class GatewayV2Dispatcher:
 
             if self.route_selector is None:
                 return self._err(403, "RETENTION_POLICY_DENIED", "No route_selector configured")
-            primary_route = self.route_selector(protocol, validated_body)
+            primary_route = _invoke_route_selector(self.route_selector, protocol, validated_body, norm_path)
             primary_att = self.retention_policy.get(primary_route)
             if primary_att is None:
                 return self._err(403, "RETENTION_POLICY_DENIED", f"Unknown route {primary_route!r}")
@@ -1763,8 +1917,9 @@ class GatewayV2Dispatcher:
                         return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for route {route_id!r}", attempts=attempts)
 
                 attempt_body = _detach_dict(masked_body)
-                attempt_body["model"] = att.model
-                if protocol in ("openai", "azure_openai"):
+                if protocol in ("openai", "openai_responses", "azure_openai", "anthropic") or "model" in attempt_body:
+                    attempt_body["model"] = att.model
+                if protocol in ("openai", "openai_responses", "azure_openai"):
                     attempt_body["store"] = False
                 outbound_recorded.append(attempt_body)
                 attempts += 1
@@ -1913,19 +2068,25 @@ class GatewayV2Dispatcher:
                     payload, headers=req_headers, allowed_anthropic_betas=self.allowed_anthropic_betas
                 )
             elif protocol == "openai_responses":
+                try:
+                    validated_body, base_feats = validate_openai_responses_request(payload)
+                except GatewayValidationError as exc:
+                    _purge_vault()
+                    return self._err(exc.status, exc.code, exc.message)
+                features = frozenset(set(base_feats) | {"streaming"})
+            elif protocol == "azure_openai":
                 if payload.get("store") is True:
                     _purge_vault()
-                    return self._err(403, "RETENTION_STORE_FORBIDDEN", "openai_responses requests must not set store=true under Zero-Data-Retention")
-                validated_body = _detach_dict(payload)
-                validated_body["store"] = False
-                features = frozenset({"responses", "streaming"})
-            else:
-                if protocol == "azure_openai" and payload.get("store") is True:
-                    _purge_vault()
                     return self._err(403, "RETENTION_STORE_FORBIDDEN", "azure_openai requests must not set store=true under Zero-Data-Retention")
+                try:
+                    validated_body, base_feats = validate_openai_chat_request(payload, headers=req_headers)
+                except GatewayValidationError as exc:
+                    _purge_vault()
+                    return self._err(exc.status, exc.code, exc.message)
+                validated_body["store"] = False
+                features = frozenset((set(base_feats) - {"chat_completions"}) | {"azure_openai", "streaming"})
+            else:
                 validated_body = _detach_dict(payload)
-                if protocol == "azure_openai":
-                    validated_body["store"] = False
                 features = frozenset({protocol, "streaming"})
 
             ctrl_err_s = self._check_runtime_controls(identity, validated_body)

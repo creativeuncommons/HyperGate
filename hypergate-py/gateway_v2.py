@@ -41,7 +41,10 @@ Zero third-party runtime dependencies: 100% Python standard library.
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import ipaddress
 import json
 import os
@@ -1844,6 +1847,8 @@ def _check_uds_dirs_safe(abs_path: str) -> str:
 
 
 def _acquire_uds_lock_and_prepare(uds_path: str) -> Tuple[str, int]:
+    if fcntl is None:
+        raise NotImplementedError("Unix Domain Sockets require POSIX fcntl support (use TCP loopback on Windows)")
     if type(uds_path) is not str or not uds_path or _has_cc(uds_path):
         raise ValueError("uds_path must be a non-empty control-free str")
     if ".." in uds_path.split(os.sep):

@@ -870,34 +870,47 @@ class PinnedEgressHTTPAdapter:
                 raise EgressError("EGRESS_POLICY_CHANGED", "EgressPolicy changed before register")
             self._active_attempts[attempt_id] = attempt
 
+        # Execute connect, send, getresponse, and redirect check EAGERLY so callers receive
+        # EgressError / EgressRedirectError / HTTP status BEFORE emitting HTTP 200 OK downstream.
+        try:
+            _assert_policy_current()
+            if hasattr(conn, "sock") and getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
+                conn.connect()
+                _assert_policy_current()
+            conn.putrequest(method_up, path, skip_host=True, skip_accept_encoding=False)
+            conn.putheader("Host", host_hdr)
+            for k, v in safe_headers.items():
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("Content-Length", str(len(body)))
+            _assert_policy_current()
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            attempt.resp = resp
+            attempt.first_byte_received = True
+            _assert_policy_current()
+            status = int(resp.status)
+            resp_headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+            if meta_out is not None:
+                meta_out["status"] = status
+                meta_out["headers"] = resp_headers
+                meta_out["pinned_ip"] = pinned_ip
+                meta_out["policy_revision"] = snap_rev
+            if 300 <= status < 400:
+                raise EgressRedirectError("EGRESS_REDIRECT_DENIED", f"Upstream redirect HTTP {status} blocked")
+        except BaseException:
+            attempt.cancel()
+            with self._lock:
+                self._active_attempts.pop(attempt_id, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+
         def _gen():
             bytes_total = 0
             try:
-                _assert_policy_current()
-                if hasattr(conn, "sock") and getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
-                    conn.connect()
-                    _assert_policy_current()
-                conn.putrequest(method_up, path, skip_host=True, skip_accept_encoding=False)
-                conn.putheader("Host", host_hdr)
-                for k, v in safe_headers.items():
-                    conn.putheader(k, v)
-                if body is not None:
-                    conn.putheader("Content-Length", str(len(body)))
-                _assert_policy_current()
-                conn.endheaders(body)
-                resp = conn.getresponse()
-                attempt.resp = resp
-                attempt.first_byte_received = True
-                _assert_policy_current()
-                status = int(resp.status)
-                resp_headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
-                if meta_out is not None:
-                    meta_out["status"] = status
-                    meta_out["headers"] = resp_headers
-                    meta_out["pinned_ip"] = pinned_ip
-                    meta_out["policy_revision"] = snap_rev
-                if 300 <= status < 400:
-                    raise EgressRedirectError("EGRESS_REDIRECT_DENIED", f"Upstream redirect HTTP {status} blocked")
                 read_fn = getattr(resp, "read1", None) or resp.read
                 while True:
                     if _time.monotonic() >= deadline_total:

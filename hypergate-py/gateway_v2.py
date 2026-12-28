@@ -86,6 +86,7 @@ try:
         StreamProtocolError,
         StreamToolJsonError,
         StructuredStreamUnmasker,
+        TextDeltaUnmasker,
         ThreeRepMasker,
         UNICODE_VERSION_EXPECTED,
         UnmappableProvenanceError,
@@ -101,6 +102,7 @@ except ImportError:
         StreamProtocolError,
         StreamToolJsonError,
         StructuredStreamUnmasker,
+        TextDeltaUnmasker,
         ThreeRepMasker,
         UNICODE_VERSION_EXPECTED,
         UnmappableProvenanceError,
@@ -998,6 +1000,112 @@ def _filter_response_headers(headers: Mapping[str, str]) -> Dict[str, str]:
     return out
 
 
+class _CloudEventStreamUnmasker:
+    """
+    Stateful split-chunk surrogate unmasker for `openai_responses`, `bedrock`, and `vertex`
+    streaming SSE / binary event-stream events, backed by `TextDeltaUnmasker`.
+    """
+
+    def __init__(
+        self,
+        zeroleak_engine: Any,
+        trace_id: str,
+        protocol: str,
+        *,
+        disclosure_authorizer: Optional[Callable[[str, str, str], bool]] = None,
+    ):
+        self._engine = zeroleak_engine
+        self._trace_id = trace_id
+        self._protocol = protocol
+        self._auth = disclosure_authorizer
+        self._unmaskers: Dict[Tuple[Any, ...], TextDeltaUnmasker] = {}
+
+    def _get_u(self, key: Tuple[Any, ...], field_kind: str = "text") -> TextDeltaUnmasker:
+        u = self._unmaskers.get(key)
+        if u is None:
+            u = TextDeltaUnmasker(
+                self._engine,
+                self._trace_id,
+                field_kind=field_kind,
+                disclosure_authorizer=self._auth,
+            )
+            self._unmaskers[key] = u
+        return u
+
+    def process_event(self, raw_ev: Any) -> List[Any]:
+        if not isinstance(raw_ev, dict):
+            return [raw_ev]
+        ev = _detach_dict(raw_ev)
+        if self._protocol == "openai_responses":
+            ev_type = str(ev.get("type") or "")
+            if ev_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                key = ("oa_resp_text", ev.get("output_index", 0), ev.get("content_index", 0))
+                ev["delta"] = self._get_u(key, "text").feed_text(ev["delta"])
+                return [ev]
+            if ev_type.endswith(".arguments.delta") and isinstance(ev.get("delta"), str):
+                key = ("oa_resp_args", ev.get("output_index", 0), ev.get("item_id", ""))
+                ev["delta"] = self._get_u(key, "json_string").feed_text(ev["delta"])
+                return [ev]
+        elif self._protocol == "bedrock":
+            cbd = ev.get("contentBlockDelta")
+            if isinstance(cbd, dict):
+                idx = cbd.get("contentBlockIndex", 0)
+                delta = cbd.get("delta")
+                if isinstance(delta, dict):
+                    if isinstance(delta.get("text"), str):
+                        delta["text"] = self._get_u(("bedrock_text", idx), "text").feed_text(delta["text"])
+                        return [ev]
+                    tu = delta.get("toolUse")
+                    if isinstance(tu, dict) and isinstance(tu.get("input"), str):
+                        tu["input"] = self._get_u(("bedrock_tool", idx), "json_string").feed_text(tu["input"])
+                        return [ev]
+        elif self._protocol == "vertex":
+            cands = ev.get("candidates")
+            if isinstance(cands, list):
+                for ci, cand in enumerate(cands):
+                    if not isinstance(cand, dict):
+                        continue
+                    content = cand.get("content")
+                    if not isinstance(content, dict):
+                        continue
+                    parts = content.get("parts")
+                    if not isinstance(parts, list):
+                        continue
+                    for pi, part in enumerate(parts):
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            part["text"] = self._get_u(("vertex_text", ci, pi), "text").feed_text(part["text"])
+                return [ev]
+        return [
+            _restore_json_values_iterative(
+                ev,
+                self._trace_id,
+                self._engine,
+                "text",
+                self._auth,
+            )
+        ]
+
+    def finalize(self) -> List[Dict[str, Any]]:
+        flushed: List[Dict[str, Any]] = []
+        for key, u in list(self._unmaskers.items()):
+            tail = u.finish()
+            if not tail:
+                continue
+            kind = key[0]
+            if kind == "oa_resp_text":
+                flushed.append({"type": "response.output_text.delta", "output_index": key[1], "content_index": key[2], "delta": tail})
+            elif kind == "oa_resp_args":
+                flushed.append({"type": "response.function_call_arguments.delta", "output_index": key[1], "item_id": key[2], "delta": tail})
+            elif kind == "bedrock_text":
+                flushed.append({"contentBlockDelta": {"contentBlockIndex": key[1], "delta": {"text": tail}}})
+            elif kind == "bedrock_tool":
+                flushed.append({"contentBlockDelta": {"contentBlockIndex": key[1], "delta": {"toolUse": {"input": tail}}}})
+            elif kind == "vertex_text":
+                flushed.append({"candidates": [{"index": key[1], "content": {"parts": [{"text": tail}]}}]})
+        self._unmaskers.clear()
+        return flushed
+
+
 class GatewayV2Dispatcher:
     """Authoritative Gate G2 dispatcher enforcing auth, RetentionPolicy, EgressPolicy, ZeroLeak, budget, and failover."""
 
@@ -1021,6 +1129,9 @@ class GatewayV2Dispatcher:
         stream_accounting_hooks: Optional[Mapping[str, Callable[..., Any]]] = None,
         request_accounting_hooks: Optional[Mapping[str, Callable[..., Any]]] = None,
         model_alias_resolver: Optional[Callable[[str], str]] = None,
+        guard_engine: Optional[Any] = None,
+        killswitch_client: Optional[Any] = None,
+        otlp_exporter: Optional[Any] = None,
         max_raw_stream_events: int = 20_000,
         max_raw_stream_bytes: int = 8 * 1024 * 1024,
         max_single_event_bytes: int = 512 * 1024,
@@ -1077,6 +1188,9 @@ class GatewayV2Dispatcher:
         self.stream_accounting_hooks = dict(stream_accounting_hooks) if stream_accounting_hooks is not None else None
         self.request_accounting_hooks = dict(request_accounting_hooks) if request_accounting_hooks is not None else None
         self.model_alias_resolver = model_alias_resolver
+        self.guard_engine = guard_engine
+        self.killswitch_client = killswitch_client
+        self.otlp_exporter = otlp_exporter
         self.max_raw_stream_events = int(max_raw_stream_events)
         self.max_raw_stream_bytes = int(max_raw_stream_bytes)
         self.max_single_event_bytes = int(max_single_event_bytes)
@@ -1096,6 +1210,83 @@ class GatewayV2Dispatcher:
             return None
         val = self.clock_ms()
         return val if type(val) is int and val >= 0 else None
+
+    def _check_runtime_controls(
+        self,
+        identity: Optional[IdentityContext],
+        validated_body: Dict[str, Any],
+    ) -> Optional[GatewayResponse]:
+        """Enforce wired KillswitchClient and ZeroGuardEngine checks prior to upstream dispatch."""
+        if self.killswitch_client is not None:
+            scopes: Dict[str, str] = {"global": "all"}
+            if identity is not None:
+                tid = getattr(identity, "tenant_id", None)
+                if tid:
+                    scopes["tenant"] = str(tid)
+                pid = getattr(identity, "principal_id", None)
+                if pid:
+                    scopes["principal"] = str(pid)
+            try:
+                ks_dec = self.killswitch_client.check(scopes, is_sensitive_or_mutating=True)
+            except Exception as exc:
+                return self._err(503, "KILLSWITCH_CHECK_ERROR", f"Killswitch check failed closed: {type(exc).__name__}")
+            if not getattr(ks_dec, "allowed", False):
+                return self._err(
+                    503,
+                    getattr(ks_dec, "error_code", None) or "KILLSWITCH_ACTIVE",
+                    getattr(ks_dec, "reason", None) or "Killswitch denied request",
+                )
+        if self.guard_engine is not None:
+            sid = str(getattr(identity, "jti", None) or getattr(identity, "principal_id", None) or "gateway")
+            for tool in (validated_body.get("tools") or []):
+                if not isinstance(tool, dict):
+                    continue
+                fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                tname = str(fn.get("name") or "")
+                if not tname:
+                    continue
+                v = self.guard_engine.evaluate_tool_call(tname, fn.get("parameters") or {}, session_id=sid)
+                if not getattr(v, "allowed", True):
+                    return self._err(403, "POLICY_DENIED", f"ZeroGuard denied tool {tname!r}: {getattr(v, 'message', '')}")
+            for msg in (validated_body.get("messages") or []):
+                if not isinstance(msg, dict):
+                    continue
+                for tc in (msg.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    tname = str(fn.get("name") or "")
+                    if not tname:
+                        continue
+                    targs = fn.get("arguments")
+                    if isinstance(targs, str):
+                        try:
+                            targs = json.loads(targs)
+                        except Exception:
+                            targs = {"raw": targs}
+                    v = self.guard_engine.evaluate_tool_call(tname, targs if isinstance(targs, dict) else {}, session_id=sid)
+                    if not getattr(v, "allowed", True):
+                        return self._err(403, "POLICY_DENIED", f"ZeroGuard denied tool_call {tname!r}: {getattr(v, 'message', '')}")
+        return None
+
+    def _build_stream_unmasker(self, protocol: str, vault_trace_id: str, identity: Optional[IdentityContext]) -> Any:
+        if self.masker is None:
+            return None
+        auth = self._build_disclosure_authorizer(identity)
+        if protocol in ("openai", "azure_openai", "anthropic"):
+            unm_proto = "anthropic" if protocol == "anthropic" else "openai"
+            return StructuredStreamUnmasker(
+                self.masker.engine,
+                vault_trace_id,
+                unm_proto,
+                disclosure_authorizer=auth,
+            )
+        return _CloudEventStreamUnmasker(
+            self.masker.engine,
+            vault_trace_id,
+            protocol,
+            disclosure_authorizer=auth,
+        )
 
     def _resolve_route_account(self, route_id: str, att_account: str) -> Optional[str]:
         if self.route_account_resolver is not None:
@@ -1239,12 +1430,16 @@ class GatewayV2Dispatcher:
                 elif protocol == "openai_responses":
                     if type(payload) is not dict:
                         raise GatewayValidationError(400, "REQUEST_INVALID", "Responses payload must be a dict")
-                    validated_body = dict(payload)
+                    if payload.get("store") is True:
+                        raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "openai_responses requests must not set store=true under Zero-Data-Retention")
+                    validated_body = _detach_dict(payload)
                     validated_body["store"] = False
                     features = frozenset({"responses"} | ({"streaming"} if payload.get("stream") is True else set()))
                 elif protocol in ("azure_openai", "bedrock", "vertex"):
                     if type(payload) is not dict:
                         raise GatewayValidationError(400, "REQUEST_INVALID", f"{protocol} payload must be a dict")
+                    if protocol == "azure_openai" and payload.get("store") is True:
+                        raise GatewayValidationError(403, "RETENTION_STORE_FORBIDDEN", "azure_openai requests must not set store=true under Zero-Data-Retention")
                     validated_body = _detach_dict(payload)
                     if protocol == "azure_openai":
                         validated_body["store"] = False
@@ -1260,6 +1455,10 @@ class GatewayV2Dispatcher:
                     )
             except GatewayValidationError as exc:
                 return self._err(exc.status, exc.code, exc.message)
+
+            ctrl_err = self._check_runtime_controls(identity, validated_body)
+            if ctrl_err is not None:
+                return ctrl_err
 
             if validated_body.get("stream") is True:
                 if self.stream_transport is None:
@@ -1324,7 +1523,7 @@ class GatewayV2Dispatcher:
                 except GatewayValidationError as exc:
                     return self._err(exc.status, exc.code, exc.message)
                 s_masked["model"] = s_att.model
-                if protocol == "openai":
+                if protocol in ("openai", "openai_responses", "azure_openai"):
                     s_masked["store"] = False
 
                 s_hooks = self.stream_accounting_hooks
@@ -1372,16 +1571,7 @@ class GatewayV2Dispatcher:
                 stream_failed_code: Optional[str] = None
                 settle_failed = False
                 try:
-                    s_unmasker = (
-                        StructuredStreamUnmasker(
-                            self.masker.engine,
-                            vault_trace_id,
-                            protocol,
-                            disclosure_authorizer=self._build_disclosure_authorizer(identity),
-                        )
-                        if (self.masker is not None and protocol in ("openai", "anthropic"))
-                        else None
-                    )
+                    s_unmasker = self._build_stream_unmasker(protocol, vault_trace_id, identity)
                     s_bound_auth = self._build_disclosure_authorizer(identity) if self.masker is not None else None
                     stream_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
                     for raw_ev in stream_iter:
@@ -1722,11 +1912,26 @@ class GatewayV2Dispatcher:
                 validated_body, features = validate_anthropic_messages_request(
                     payload, headers=req_headers, allowed_anthropic_betas=self.allowed_anthropic_betas
                 )
+            elif protocol == "openai_responses":
+                if payload.get("store") is True:
+                    _purge_vault()
+                    return self._err(403, "RETENTION_STORE_FORBIDDEN", "openai_responses requests must not set store=true under Zero-Data-Retention")
+                validated_body = _detach_dict(payload)
+                validated_body["store"] = False
+                features = frozenset({"responses", "streaming"})
             else:
-                validated_body = dict(payload)
-                if protocol == "openai_responses":
+                if protocol == "azure_openai" and payload.get("store") is True:
+                    _purge_vault()
+                    return self._err(403, "RETENTION_STORE_FORBIDDEN", "azure_openai requests must not set store=true under Zero-Data-Retention")
+                validated_body = _detach_dict(payload)
+                if protocol == "azure_openai":
                     validated_body["store"] = False
                 features = frozenset({protocol, "streaming"})
+
+            ctrl_err_s = self._check_runtime_controls(identity, validated_body)
+            if ctrl_err_s is not None:
+                _purge_vault()
+                return ctrl_err_s
 
             active_egress_s = self.egress_adapter.policy if self.egress_adapter is not None else self.egress_policy
             if active_egress_s is not None and not active_egress_s.rules:
@@ -1786,9 +1991,11 @@ class GatewayV2Dispatcher:
             s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
             if "model" in s_masked:
                 s_masked["model"] = s_att.model
-            if protocol in ("openai", "openai_responses"):
+            if protocol in ("openai", "openai_responses", "azure_openai"):
                 s_masked["store"] = False
 
+            # Reserve budget BEFORE upstream handshake, and transition to DISPATCHED ONLY AFTER
+            # egress validation + HTTP 200 handshake succeed so pre-stream failures release cleanly!
             s_hooks = self.stream_accounting_hooks
             s_res_token = None
             s_dispatched = False
@@ -1800,8 +2007,6 @@ class GatewayV2Dispatcher:
                 if not s_res_token:
                     _purge_vault()
                     return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
-                s_hooks["dispatch"](s_res_token, s_route, identity)
-                s_dispatched = True
             elif self.reserve_attempt_fn is not None:
                 ok_b = self.reserve_attempt_fn(0, s_route, identity) is True
                 if not ok_b:
@@ -1809,18 +2014,57 @@ class GatewayV2Dispatcher:
                     return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
                 s_dispatched = True
 
-            s_bound_auth_live = self._build_disclosure_authorizer(identity) if self.masker is not None else None
-            if self.masker is not None and protocol in ("openai", "anthropic"):
-                s_unmasker: Optional[StructuredStreamUnmasker] = StructuredStreamUnmasker(
-                    self.masker.engine,
-                    vault_trace_id,
-                    protocol,
-                    disclosure_authorizer=s_bound_auth_live,
-                )
-            else:
-                s_unmasker = None
+            try:
+                raw_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
+            except (EgressRedirectError, EgressError) as exc:
+                if s_hooks is not None and s_res_token is not None:
+                    try:
+                        s_hooks["release"](s_res_token)
+                    except Exception:
+                        pass
+                _purge_vault()
+                return self._err(403, exc.code or "EGRESS_IP_DENIED", str(exc))
+            except GatewayValidationError as exc:
+                if s_hooks is not None and s_res_token is not None:
+                    try:
+                        if exc.status in (400, 401, 403, 404, 429):
+                            s_hooks["release"](s_res_token)
+                        else:
+                            s_hooks["dispatch"](s_res_token, s_route, identity)
+                            s_hooks["mark_unknown_outcome"](s_res_token, exc.code)
+                    except Exception:
+                        pass
+                _purge_vault()
+                return self._err(exc.status, exc.code, exc.message)
+            except Exception as exc:
+                if s_hooks is not None and s_res_token is not None:
+                    try:
+                        s_hooks["release"](s_res_token)
+                    except Exception:
+                        pass
+                _purge_vault()
+                return self._err(502, "UPSTREAM_ERROR", f"Streaming open failed: {type(exc).__name__}")
 
-            raw_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
+            if s_hooks is not None and s_res_token is not None:
+                try:
+                    s_hooks["dispatch"](s_res_token, s_route, identity)
+                    s_dispatched = True
+                except Exception:
+                    try:
+                        s_hooks["release"](s_res_token)
+                    except Exception:
+                        pass
+                    close_fn = getattr(raw_iter, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                    _purge_vault()
+                    return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for {s_route!r}", attempts=0)
+
+            s_bound_auth_live = self._build_disclosure_authorizer(identity) if self.masker is not None else None
+            s_unmasker = self._build_stream_unmasker(protocol, vault_trace_id, identity)
 
             def _event_gen() -> Iterator[Dict[str, Any]]:
                 try:
@@ -1838,7 +2082,9 @@ class GatewayV2Dispatcher:
                         else:
                             yield raw_ev
                     if s_unmasker is not None:
-                        s_unmasker.finalize()
+                        flushed = s_unmasker.finalize()
+                        if flushed:
+                            yield from flushed
                 finally:
                     close_fn = getattr(raw_iter, "close", None)
                     if callable(close_fn):
@@ -2054,7 +2300,7 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
                 self.wfile.flush()
                 emitted.append(ev)
-            if protocol in ("openai", "openai_responses"):
+            if protocol in ("openai", "openai_responses", "azure_openai"):
                 done_frame = b"data: [DONE]\n\n"
                 self.wfile.write(f"{len(done_frame):x}\r\n".encode("ascii") + done_frame + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
@@ -2605,37 +2851,36 @@ def make_pinned_sse_stream_transport(
             max_response_bytes=max_bytes,
             meta_out=meta,
         )
-        # Prime the response status/headers check incrementally via a thin generator
+        # Status check runs SYNCHRONOUSLY because request_stream() performed the handshake eagerly
+        status = int(meta.get("status", 200))
+        if status != 200:
+            close_fn = getattr(raw_stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            raise GatewayValidationError(
+                429 if status == 429 else 502,
+                "UPSTREAM_STREAM_ERROR",
+                f"Upstream streaming route {route_id!r} returned HTTP {status}",
+            )
+
         def _iter_events() -> Iterator[Dict[str, Any]]:
             it = iter(raw_stream)
             try:
-                try:
-                    first_chunk = next(it)
-                except StopIteration:
-                    first_chunk = b""
-                status = meta.get("status", 200)
-                if status != 200:
-                    raise GatewayValidationError(
-                        502,
-                        "UPSTREAM_STREAM_ERROR",
-                        f"Upstream streaming route {route_id!r} returned HTTP {status}",
-                    )
-                def _chained() -> Iterator[bytes]:
-                    if first_chunk:
-                        yield first_chunk
-                    yield from it
                 if is_bedrock:
                     try:
                         from cloud_auth import parse_aws_eventstream_chunks
                     except ImportError:
                         from hypergate.cloud_auth import parse_aws_eventstream_chunks
                     yield from parse_aws_eventstream_chunks(
-                        _chained(), max_events=max_events, max_bytes=max_bytes
+                        it, max_events=max_events, max_bytes=max_bytes
                     )
                 else:
                     sse_proto = protocol if protocol in ("anthropic", "vertex", "azure_openai") else "openai"
                     yield from parse_sse_byte_stream(
-                        _chained(),
+                        it,
                         protocol=sse_proto,
                         max_events=max_events,
                         max_bytes=max_bytes,

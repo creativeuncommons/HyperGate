@@ -477,7 +477,7 @@ class VertexOAuthTokenProvider:
             return env_tok, now + 3000.0
 
         sa_info = self._sa_info
-        sa_path = self._sa_path or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        sa_path = self._sa_path or ("" if self._use_metadata else os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
         if sa_info is None and sa_path:
             p = Path(sa_path)
             if not p.is_file():
@@ -584,9 +584,11 @@ def build_provider_auth_headers(
     url: str,
     body: bytes,
     api_key: Optional[str] = None,
+    entra_bearer_token: Optional[str] = None,
     region: str = "us-east-1",
     aws_secret_key: Optional[str] = None,
     aws_session_token: Optional[str] = None,
+    aws_credentials_provider: Optional[AWSCredentialsProvider] = None,
     vertex_token_provider: Optional[VertexOAuthTokenProvider] = None,
     extra_headers: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
@@ -597,19 +599,23 @@ def build_provider_auth_headers(
             return {}
         return {"x-api-key": api_key.strip(), "anthropic-version": "2023-06-01"}
     if p in ("azure", "azure_openai", "azure-openai"):
-        return build_azure_openai_headers(api_key=api_key)
+        return build_azure_openai_headers(api_key=api_key, entra_bearer_token=entra_bearer_token)
     if p in ("bedrock", "aws_bedrock", "aws-bedrock"):
-        if not api_key or not aws_secret_key:
+        if aws_credentials_provider is not None:
+            ak, sk, st = aws_credentials_provider.get_credentials()
+        else:
+            ak, sk, st = api_key or "", aws_secret_key or "", aws_session_token
+        if not ak or not sk:
             raise CloudAuthError("SIGV4_CONFIG_INVALID", "Bedrock requires AWS access key and secret key")
         return sign_aws_sigv4_headers(
             method=method,
             url=url,
             body=body,
-            access_key_id=api_key,
-            secret_access_key=aws_secret_key,
+            access_key_id=ak,
+            secret_access_key=sk,
             region=region,
             service="bedrock",
-            session_token=aws_session_token,
+            session_token=st,
             extra_headers=extra_headers,
         )
     if p in ("vertex", "vertex_ai", "google_vertex"):
@@ -624,6 +630,7 @@ def build_provider_auth_headers(
 
 __all__ = [
     "CloudAuthError",
+    "AWSCredentialsProvider",
     "sign_aws_sigv4_headers",
     "encode_aws_eventstream_frame",
     "parse_aws_eventstream_chunks",

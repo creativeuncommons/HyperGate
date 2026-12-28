@@ -192,9 +192,17 @@ class EgressDecision:
 class EgressPolicy:
     """Default-deny egress policy validating hostname, port, scheme, and ALL resolved IPs."""
 
-    def __init__(self, rules: Sequence[EgressRule] = (), *, policy_revision: int = 1):
+    def __init__(
+        self,
+        rules: Sequence[EgressRule] = (),
+        *,
+        policy_revision: int = 1,
+        ip_family: str = "any",
+    ):
         if type(policy_revision) is not int or policy_revision < 1:
             raise ValueError("policy_revision must be an exact int >= 1")
+        if ip_family not in ("any", "ipv4", "ipv6"):
+            raise ValueError("ip_family must be 'any', 'ipv4', or 'ipv6'")
         if type(rules) not in (list, tuple):
             raise ValueError("rules must be a list or tuple of EgressRule")
         for r in rules:
@@ -202,6 +210,7 @@ class EgressPolicy:
                 raise TypeError("Expected EgressRule instances")
         self.rules: Tuple[EgressRule, ...] = tuple(rules)
         self.policy_revision: int = policy_revision
+        self.ip_family: str = ip_family
 
     def validate_resolved_ips(
         self,
@@ -253,8 +262,24 @@ class EgressPolicy:
                 )
             parsed_addrs.append(addr)
 
-        # Require EVERY resolved IP to be permitted by at least one matching rule (blocks mixed-IP DNS rebinding)
-        for addr in parsed_addrs:
+        # Filter strictly by configured ip_family (avoids IPv6 AAAA breaking IPv4-only CIDRs on dual-stack hosts)
+        if self.ip_family == "ipv4":
+            filtered_addrs = [a for a in parsed_addrs if a.version == 4]
+        elif self.ip_family == "ipv6":
+            filtered_addrs = [a for a in parsed_addrs if a.version == 6]
+        else:
+            filtered_addrs = parsed_addrs
+        if not filtered_addrs:
+            return EgressDecision(
+                False,
+                "EGRESS_IP_DENIED",
+                None,
+                f"No resolved IPs matched ip_family={self.ip_family!r}",
+                self.policy_revision,
+            )
+
+        # Require EVERY resolved IP (of the allowed family) to be permitted (blocks mixed-IP DNS rebinding)
+        for addr in filtered_addrs:
             if not any(r.permits_ip(addr) for r in matching_rules):
                 return EgressDecision(
                     False,
@@ -264,7 +289,7 @@ class EgressPolicy:
                     self.policy_revision,
                 )
 
-        pinned = str(host_ip) if host_ip is not None else str(parsed_addrs[0])
+        pinned = str(host_ip) if host_ip is not None else str(filtered_addrs[0])
         return EgressDecision(True, None, pinned, "All resolved IPs permitted", self.policy_revision)
 
 
@@ -421,17 +446,31 @@ class PinnedEgressHTTPAdapter:
         resolver: Optional[Callable[[str, int], Sequence[str]]] = None,
         connection_factory: Optional[Callable[[str, str, int, str, float], Any]] = None,
         ssl_context: Optional[ssl.SSLContext] = None,
+        ca_bundle: Optional[str] = None,
         timeout: float = 30.0,
+        stream_idle_timeout_s: float = 60.0,
+        stream_total_timeout_s: float = 300.0,
+        max_idle_per_key: int = 16,
     ):
         if not isinstance(policy, EgressPolicy):
             raise TypeError("policy must be an EgressPolicy instance")
+        if ssl_context is not None and ca_bundle is not None:
+            raise ValueError("Specify at most one of ssl_context or ca_bundle")
+        if ca_bundle is not None:
+            ctx = ssl.create_default_context(cafile=ca_bundle)
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ssl_context = ctx
         self._lock = threading.RLock()
         self._policy = policy
         self._resolver = resolver or _default_dns_resolver
         self._connection_factory = connection_factory
         self._ssl_context = ssl_context
         self._timeout = float(timeout)
-        self._pool: Dict[Tuple[str, str, int, str], Tuple[Any, float]] = {}
+        self._stream_idle_timeout_s = float(stream_idle_timeout_s)
+        self._stream_total_timeout_s = float(stream_total_timeout_s)
+        self._max_idle_per_key = max(1, int(max_idle_per_key))
+        self._pool: Dict[Tuple[str, str, int, str], List[Tuple[Any, float]]] = {}
         self._active_attempts: Dict[int, _CancellableAttempt] = {}
         self._generation: int = 1
         self._pool_revision = int(policy.policy_revision)
@@ -458,20 +497,31 @@ class PinnedEgressHTTPAdapter:
             att.cancel()
 
     def _sweep_expired_pool_unlocked(self, now_mono: float) -> None:
-        expired = [k for k, (_c, ts) in self._pool.items() if (now_mono - ts) > _MAX_IDLE_CONN_AGE_S]
-        for k in expired:
-            c, _ts = self._pool.pop(k)
-            try:
-                c.close()
-            except Exception:
-                pass
+        empty_keys: List[Tuple[str, str, int, str]] = []
+        for k, entries in self._pool.items():
+            alive: List[Tuple[Any, float]] = []
+            for c, ts in entries:
+                if (now_mono - ts) > _MAX_IDLE_CONN_AGE_S:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                else:
+                    alive.append((c, ts))
+            if alive:
+                self._pool[k] = alive
+            else:
+                empty_keys.append(k)
+        for k in empty_keys:
+            self._pool.pop(k, None)
 
     def _close_pool_unlocked(self) -> None:
-        for conn, _ts in self._pool.values():
-            try:
-                conn.close()
-            except Exception:
-                pass
+        for entries in self._pool.values():
+            for conn, _ts in entries:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         self._pool.clear()
 
     def close(self) -> None:
@@ -481,7 +531,7 @@ class PinnedEgressHTTPAdapter:
     @property
     def pooled_connection_count(self) -> int:
         with self._lock:
-            return len(self._pool)
+            return sum(len(v) for v in self._pool.values())
 
     def request(
         self,
@@ -559,7 +609,10 @@ class PinnedEgressHTTPAdapter:
             self._sweep_expired_pool_unlocked(_time.monotonic())
             if self._generation != snap_gen or int(self._policy.policy_revision) != snap_rev:
                 raise EgressError("EGRESS_POLICY_CHANGED", "EgressPolicy changed before connect")
-            pooled = self._pool.pop(pool_key, None)
+            bucket = self._pool.get(pool_key)
+            pooled = bucket.pop() if bucket else None
+            if bucket is not None and not bucket:
+                self._pool.pop(pool_key, None)
         conn = None
         if pooled is not None:
             p_conn, p_ts = pooled
@@ -682,11 +735,12 @@ class PinnedEgressHTTPAdapter:
 
         with self._lock:
             if self._generation == snap_gen and resp_headers.get("connection", "").lower() != "close":
-                displaced = self._pool.pop(pool_key, None)
-                self._pool[pool_key] = (conn, _time.monotonic())
-                if displaced is not None:
+                bucket = self._pool.setdefault(pool_key, [])
+                bucket.append((conn, _time.monotonic()))
+                while len(bucket) > self._max_idle_per_key:
+                    old_conn, _old_ts = bucket.pop(0)
                     try:
-                        displaced[0].close()
+                        old_conn.close()
                     except Exception:
                         pass
             else:
@@ -702,6 +756,177 @@ class PinnedEgressHTTPAdapter:
             pinned_ip=pinned_ip,
             policy_revision=snap_rev,
         )
+
+    def request_stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        body: Optional[bytes] = None,
+        chunk_size: int = 4096,
+        max_response_bytes: int = 8 * 1024 * 1024,
+        meta_out: Optional[Dict[str, Any]] = None,
+    ):
+        """
+        Incrementally yield raw response bytes from a pinned connection WITHOUT buffering
+        the entire body to EOF (`TTFT` equals upstream first-chunk latency).
+        Preserves DNS pinning, redirect blocking, header validation, policy-revision
+        cancellation, and separate idle/total stream deadlines.
+        """
+        import time as _time
+
+        if type(method) is not str or not method.isascii() or _has_cc(method):
+            raise EgressError("EGRESS_METHOD_DENIED", "Invalid HTTP method")
+        method_up = method.upper()
+        if method_up not in _ALLOWED_HTTP_METHODS:
+            raise EgressError("EGRESS_METHOD_DENIED", f"Disallowed HTTP method: {method_up!r}")
+        scheme, host, port, path = _parse_and_validate_url(url)
+
+        safe_headers: Dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            if type(k) is not str or type(v) is not str or _has_cc(k) or _has_cc(v):
+                raise EgressError("EGRESS_HEADER_DENIED", "Control chars or non-str HTTP header rejected")
+            if not _HTTP_HEADER_TOKEN_RE.fullmatch(k):
+                raise EgressError("EGRESS_HEADER_DENIED", f"Invalid HTTP header name: {k!r}")
+            if k.lower() in _FORBIDDEN_REQUEST_HEADERS:
+                raise EgressError("EGRESS_HEADER_DENIED", f"Forbidden framing/hop-by-hop header: {k!r}")
+            safe_headers[k] = v
+
+        with self._lock:
+            pol = self._policy
+            snap_rev = int(pol.policy_revision)
+            snap_gen = self._generation
+            if snap_rev != self._pool_revision:
+                self._close_pool_unlocked()
+                self._pool_revision = snap_rev
+
+        try:
+            resolved = list(self._resolver(host, port))
+        except Exception as exc:
+            raise EgressError("EGRESS_DNS_ERROR", f"DNS resolution failed: {exc}") from exc
+
+        decision = pol.validate_resolved_ips(host, port, scheme, resolved)
+        if not decision.allowed or not decision.pinned_ip:
+            raise EgressError(decision.error_code or "EGRESS_IP_DENIED", decision.reason)
+
+        pinned_ip = decision.pinned_ip
+        host_hdr = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        if (scheme == "https" and port != 443) or (scheme == "http" and port != 80):
+            host_hdr = f"{host_hdr}:{port}"
+
+        attempt = _CancellableAttempt(snap_gen)
+        attempt_id = id(attempt)
+        deadline_total = _time.monotonic() + self._stream_total_timeout_s
+
+        def _assert_policy_current() -> None:
+            with self._lock:
+                if attempt.cancelled or self._generation != snap_gen or int(self._policy.policy_revision) != snap_rev:
+                    if attempt.first_byte_received:
+                        raise EgressPostFirstByteError(
+                            "EGRESS_POLICY_CHANGED",
+                            f"EgressPolicy changed mid-stream (gen {snap_gen} -> {self._generation})",
+                        )
+                    raise EgressError(
+                        "EGRESS_POLICY_CHANGED",
+                        f"EGRESS_POLICY_CHANGED mid-attempt (gen {snap_gen} -> {self._generation})",
+                    )
+
+        if self._connection_factory is not None:
+            conn = self._connection_factory(scheme, host, port, pinned_ip, self._stream_idle_timeout_s)
+        elif scheme == "https":
+            conn = _PinnedIPHTTPSConnection(
+                original_host=host,
+                pinned_ip=pinned_ip,
+                port=port,
+                timeout=self._stream_idle_timeout_s,
+                ssl_context=self._ssl_context,
+            )
+        else:
+            conn = _PinnedIPHTTPConnection(
+                original_host=host,
+                pinned_ip=pinned_ip,
+                port=port,
+                timeout=self._stream_idle_timeout_s,
+            )
+        if isinstance(conn, http.client.HTTPConnection):
+            conn.auto_open = 0
+            conn.response_class = _make_tracking_response_class(attempt)
+        if hasattr(conn, "_on_raw_socket"):
+            def _reg_sock(rs: Any) -> None:
+                with self._lock:
+                    attempt.raw_sock = rs
+                    if attempt.cancelled or self._generation != snap_gen:
+                        try:
+                            rs.close()
+                        except Exception:
+                            pass
+            conn._on_raw_socket = _reg_sock
+
+        attempt.conn = conn
+        with self._lock:
+            if self._generation != snap_gen or int(self._policy.policy_revision) != snap_rev:
+                attempt.cancel()
+                raise EgressError("EGRESS_POLICY_CHANGED", "EgressPolicy changed before register")
+            self._active_attempts[attempt_id] = attempt
+
+        def _gen():
+            bytes_total = 0
+            try:
+                _assert_policy_current()
+                if hasattr(conn, "sock") and getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
+                    conn.connect()
+                    _assert_policy_current()
+                conn.putrequest(method_up, path, skip_host=True, skip_accept_encoding=False)
+                conn.putheader("Host", host_hdr)
+                for k, v in safe_headers.items():
+                    conn.putheader(k, v)
+                if body is not None:
+                    conn.putheader("Content-Length", str(len(body)))
+                _assert_policy_current()
+                conn.endheaders(body)
+                resp = conn.getresponse()
+                attempt.resp = resp
+                attempt.first_byte_received = True
+                _assert_policy_current()
+                status = int(resp.status)
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+                if meta_out is not None:
+                    meta_out["status"] = status
+                    meta_out["headers"] = resp_headers
+                    meta_out["pinned_ip"] = pinned_ip
+                    meta_out["policy_revision"] = snap_rev
+                if 300 <= status < 400:
+                    raise EgressRedirectError("EGRESS_REDIRECT_DENIED", f"Upstream redirect HTTP {status} blocked")
+                read_fn = getattr(resp, "read1", None) or resp.read
+                while True:
+                    if _time.monotonic() >= deadline_total:
+                        raise EgressPostFirstByteError("EGRESS_STREAM_TIMEOUT", "Stream total wall-clock deadline exceeded")
+                    _assert_policy_current()
+                    chunk = read_fn(chunk_size)
+                    if not chunk:
+                        break
+                    bytes_total += len(chunk)
+                    if bytes_total > max_response_bytes:
+                        raise EgressPostFirstByteError("EGRESS_RESPONSE_TOO_LARGE", f"Stream exceeds {max_response_bytes} bytes")
+                    yield chunk
+            except EgressError:
+                attempt.cancel()
+                raise
+            except Exception as exc:
+                attempt.cancel()
+                if attempt.first_byte_received:
+                    raise EgressPostFirstByteError("EGRESS_POST_FIRST_BYTE", f"Stream I/O error: {exc}") from exc
+                raise
+            finally:
+                with self._lock:
+                    self._active_attempts.pop(attempt_id, None)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        return _gen()
 
 
 __all__ = [

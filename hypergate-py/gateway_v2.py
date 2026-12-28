@@ -86,6 +86,7 @@ try:
         ThreeRepMasker,
         UNICODE_VERSION_EXPECTED,
         UnmappableProvenanceError,
+        _restore_json_values_iterative,
         build_shadow_segments,
     )
     try:
@@ -100,6 +101,7 @@ except ImportError:
         ThreeRepMasker,
         UNICODE_VERSION_EXPECTED,
         UnmappableProvenanceError,
+        _restore_json_values_iterative,
         build_shadow_segments,
     )
     try:
@@ -117,9 +119,46 @@ _RAW_REQUESTLINE_RE = re.compile(r"^([A-Z]+) ([^ \t\r\n]+) HTTP/1\.[01]\r?\n?$")
 
 _ALLOWED_ENDPOINTS = {
     ("POST", "/v1/chat/completions"): "openai",
+    ("POST", "/v1/responses"): "openai_responses",
     ("POST", "/v1/messages"): "anthropic",
     ("GET", "/health"): "health",
 }
+_AZURE_ENDPOINT_RE = re.compile(r"^/openai/deployments/[A-Za-z0-9._-]+/(chat/completions|responses)$")
+_AZURE_API_VER_RE = re.compile(r"^api-version=[0-9]{4}-[0-9]{2}-[0-9]{2}(-[a-z]+)?$")
+_BEDROCK_ENDPOINT_RE = re.compile(r"^/model/[A-Za-z0-9._:@/-]+/(converse|converse-stream)$")
+_VERTEX_ENDPOINT_RE = re.compile(
+    r"^/(v1beta1|v1)/projects/[A-Za-z0-9._-]+/locations/[A-Za-z0-9._-]+/"
+    r"(endpoints/openapi/chat/completions|publishers/[A-Za-z0-9._-]+/models/[A-Za-z0-9._-]+:(generateContent|streamGenerateContent))$"
+)
+
+
+def _match_endpoint(method: str, raw_target: str) -> Optional[Tuple[str, str]]:
+    """
+    Strictly match `(method, raw_target)` against allowlisted paths and query strings.
+    Returns `(protocol, path_without_query)` or `None`.
+    """
+    if not raw_target or "#" in raw_target or ".." in raw_target or "//" in raw_target:
+        return None
+    m_up = method.upper()
+    if "?" in raw_target:
+        path, query = raw_target.split("?", 1)
+        if "?" in query:
+            return None
+        if m_up == "POST" and path == "/v1/messages" and query == "beta=true":
+            return ("anthropic", path)
+        if m_up == "POST" and _AZURE_ENDPOINT_RE.fullmatch(path) and _AZURE_API_VER_RE.fullmatch(query):
+            return ("azure_openai", path)
+        if m_up == "POST" and _VERTEX_ENDPOINT_RE.fullmatch(path) and query == "alt=sse":
+            return ("vertex", path)
+        return None
+    direct = _ALLOWED_ENDPOINTS.get((m_up, raw_target))
+    if direct is not None:
+        return (direct, raw_target)
+    if m_up == "POST" and _BEDROCK_ENDPOINT_RE.fullmatch(raw_target):
+        return ("bedrock", raw_target)
+    if m_up == "POST" and _VERTEX_ENDPOINT_RE.fullmatch(raw_target):
+        return ("vertex", raw_target)
+    return None
 
 _OPENAI_ALLOWED_FIELDS = frozenset({
     "model", "messages", "tools", "tool_choice", "parallel_tool_calls",
@@ -755,6 +794,21 @@ def mask_provider_request(
         except UnmappableProvenanceError as exc:
             raise GatewayValidationError(400, "MASKING_FAILED", str(exc)) from exc
 
+    if protocol in ("openai_responses", "azure_openai", "bedrock", "vertex"):
+        if type(out.get("instructions")) is str:
+            out["instructions"] = _mask_str(out["instructions"])
+        if "input" in out:
+            out["input"] = _mask_json_strings_iterative(out["input"], _mask_str, masker)
+        if "messages" in out and type(out["messages"]) is list:
+            out["messages"] = _mask_json_strings_iterative(out["messages"], _mask_str, masker)
+        if "contents" in out and type(out["contents"]) is list:
+            out["contents"] = _mask_json_strings_iterative(out["contents"], _mask_str, masker)
+        if "system" in out:
+            out["system"] = _mask_json_strings_iterative(out["system"], _mask_str, masker)
+        if "systemInstruction" in out:
+            out["systemInstruction"] = _mask_json_strings_iterative(out["systemInstruction"], _mask_str, masker)
+        return out
+
     if protocol == "openai":
         if type(out.get("user")) is str:
             out["user"] = _mask_str(out["user"])
@@ -1148,13 +1202,12 @@ class GatewayV2Dispatcher:
         try:
             if type(method) is not str or type(raw_path) is not str or _has_cc(method) or _has_cc(raw_path):
                 return self._err(400, "REQUEST_INVALID", "Invalid method or path")
-            if "?" in raw_path or "#" in raw_path or ".." in raw_path or "//" in raw_path:
-                return self._err(403, "ENDPOINT_DENIED", "Disallowed query string or path syntax")
-            protocol = _ALLOWED_ENDPOINTS.get((method.upper(), raw_path))
-            if protocol is None:
+            ep_match = _match_endpoint(method, raw_path)
+            if ep_match is None:
                 return self._err(403, "ENDPOINT_DENIED", f"Endpoint {method.upper()} {raw_path} is not allowlisted")
+            protocol, norm_path = ep_match
             if protocol == "health":
-                return GatewayResponse(status=200, body={"status": "healthy", "gateway_version": "2.0-g2"})
+                return GatewayResponse(status=200, body={"status": "healthy", "gateway_version": "2.1.0"})
 
             req_headers = dict(headers or {})
             if _already_authenticated:
@@ -1167,11 +1220,28 @@ class GatewayV2Dispatcher:
             if payload is None:
                 return self._err(400, "REQUEST_INVALID", "Missing JSON request body")
             try:
+                eff_proto = "anthropic" if protocol == "anthropic" else "openai"
                 safe_headers, _betas = sanitize_inbound_headers(
-                    req_headers, protocol=protocol, allowed_anthropic_betas=self.allowed_anthropic_betas
+                    req_headers, protocol=eff_proto, allowed_anthropic_betas=self.allowed_anthropic_betas
                 )
                 if protocol == "openai":
                     validated_body, features = validate_openai_chat_request(payload, headers=req_headers)
+                elif protocol == "openai_responses":
+                    if type(payload) is not dict:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", "Responses payload must be a dict")
+                    validated_body = dict(payload)
+                    validated_body["store"] = False
+                    features = frozenset({"responses"} | ({"streaming"} if payload.get("stream") is True else set()))
+                elif protocol in ("azure_openai", "bedrock", "vertex"):
+                    if type(payload) is not dict:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"{protocol} payload must be a dict")
+                    validated_body = dict(payload)
+                    is_stream = (
+                        payload.get("stream") is True
+                        or norm_path.endswith("/converse-stream")
+                        or norm_path.endswith(":streamGenerateContent")
+                    )
+                    features = frozenset({protocol} | ({"streaming"} if is_stream else set()))
                 else:
                     validated_body, features = validate_anthropic_messages_request(
                         payload, headers=req_headers, allowed_anthropic_betas=self.allowed_anthropic_betas
@@ -1291,9 +1361,10 @@ class GatewayV2Dispatcher:
                             protocol,
                             disclosure_authorizer=self._build_disclosure_authorizer(identity),
                         )
-                        if self.masker is not None
+                        if (self.masker is not None and protocol in ("openai", "anthropic"))
                         else None
                     )
+                    s_bound_auth = self._build_disclosure_authorizer(identity) if self.masker is not None else None
                     stream_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
                     for raw_ev in stream_iter:
                         if _t_stream.monotonic() >= stream_deadline:
@@ -1313,6 +1384,16 @@ class GatewayV2Dispatcher:
                             return self._err(502, "STREAM_LIMIT_EXCEEDED", "Raw stream byte cap exceeded", attempts=1)
                         if s_unmasker is not None:
                             emitted = s_unmasker.process_event(raw_ev)
+                        elif self.masker is not None:
+                            emitted = [
+                                _restore_json_values_iterative(
+                                    raw_ev,
+                                    vault_trace_id,
+                                    self.masker.engine,
+                                    "text",
+                                    s_bound_auth,
+                                )
+                            ]
                         else:
                             emitted = [raw_ev]
                         for ev_item in emitted:
@@ -1471,14 +1552,23 @@ class GatewayV2Dispatcher:
                 if up_res.error is None and 200 <= up_res.status < 300:
                     resp_body = up_res.body or {}
                     if self.masker is not None:
-                        unmasker = StructuredStreamUnmasker(
-                            self.masker.engine,
-                            vault_trace_id,
-                            protocol,
-                            disclosure_authorizer=bound_authorizer,
-                        )
                         try:
-                            resp_body = unmasker.unmask_non_streaming_response(resp_body)
+                            if protocol in ("openai", "anthropic"):
+                                unmasker = StructuredStreamUnmasker(
+                                    self.masker.engine,
+                                    vault_trace_id,
+                                    protocol,
+                                    disclosure_authorizer=bound_authorizer,
+                                )
+                                resp_body = unmasker.unmask_non_streaming_response(resp_body)
+                            else:
+                                resp_body = _restore_json_values_iterative(
+                                    resp_body,
+                                    vault_trace_id,
+                                    self.masker.engine,
+                                    "text",
+                                    bound_authorizer,
+                                )
                         except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded) as exc:
                             return self._err(502, "STREAM_VALIDATION_FAILED", str(exc), attempts=attempts)
                     resp_hdrs = _filter_response_headers(up_res.headers)
@@ -1507,6 +1597,208 @@ class GatewayV2Dispatcher:
             if self.masker is not None:
                 # Unconditional ephemeral vault session purge
                 self.masker.engine.vault.purge(vault_trace_id)
+
+    def open_stream(
+        self,
+        method: str,
+        raw_path: str,
+        payload: Optional[Dict[str, Any]],
+        headers: Optional[Mapping[str, str]] = None,
+        *,
+        _preauthenticated_identity: Optional[IdentityContext] = None,
+        _already_authenticated: bool = False,
+    ) -> Any:
+        """
+        Validate, authenticate, check retention/egress/budget, mask, and return either:
+        - a `GatewayResponse` error if pre-stream checks fail closed, OR
+        - a tuple `(protocol, event_iterator, response_headers, finalize_cb)` where
+          `event_iterator` yields unmasked SSE/event-stream events **incrementally**
+          without buffering to EOF (`TTFT` equals upstream first-event latency).
+        """
+        vault_trace_id = f"gws-{secrets.token_hex(16)}"
+        purged = False
+
+        def _purge_vault() -> None:
+            nonlocal purged
+            if not purged and self.masker is not None:
+                purged = True
+                try:
+                    self.masker.engine.vault.purge(vault_trace_id)
+                except Exception:
+                    pass
+
+        try:
+            ep_match = _match_endpoint(method, raw_path)
+            if ep_match is None:
+                _purge_vault()
+                return self._err(403, "ENDPOINT_DENIED", f"Endpoint {method.upper()} {raw_path} is not allowlisted")
+            protocol, norm_path = ep_match
+            req_headers = dict(headers or {})
+            if _already_authenticated:
+                identity: Optional[IdentityContext] = _preauthenticated_identity
+            else:
+                identity, auth_err = self.authenticate_headers(req_headers)
+                if auth_err is not None:
+                    _purge_vault()
+                    return auth_err
+            if payload is None or type(payload) is not dict:
+                _purge_vault()
+                return self._err(400, "REQUEST_INVALID", "Missing JSON request body")
+
+            eff_proto = "anthropic" if protocol == "anthropic" else "openai"
+            safe_headers, _betas = sanitize_inbound_headers(
+                req_headers, protocol=eff_proto, allowed_anthropic_betas=self.allowed_anthropic_betas
+            )
+            if protocol == "openai":
+                validated_body, features = validate_openai_chat_request(payload, headers=req_headers)
+            elif protocol == "anthropic":
+                validated_body, features = validate_anthropic_messages_request(
+                    payload, headers=req_headers, allowed_anthropic_betas=self.allowed_anthropic_betas
+                )
+            else:
+                validated_body = dict(payload)
+                if protocol == "openai_responses":
+                    validated_body["store"] = False
+                features = frozenset({protocol, "streaming"})
+
+            active_egress_s = self.egress_adapter.policy if self.egress_adapter is not None else self.egress_policy
+            if active_egress_s is not None and not active_egress_s.rules:
+                _purge_vault()
+                return self._err(403, "EGRESS_DEFAULT_DENY", "Configured EgressPolicy denies all outbound targets")
+            if self.masker is None and not self.allow_unmasked:
+                _purge_vault()
+                return self._err(503, "MASKER_REQUIRED", "ThreeRepMasker is required unless allow_unmasked=True")
+            if (
+                self.reserve_attempt_fn is None
+                and self.stream_accounting_hooks is None
+                and not self.allow_unbudgeted
+            ):
+                _purge_vault()
+                return self._err(503, "BUDGET_RESERVATION_REQUIRED", "Budget reservation required unless allow_unbudgeted=True")
+            now_ms_s = self._read_clock_ms()
+            if now_ms_s is None:
+                _purge_vault()
+                return self._err(503, "RETENTION_ATTESTATION_INVALID", "Trusted clock_ms is required")
+            if self.route_selector is None:
+                _purge_vault()
+                return self._err(403, "RETENTION_POLICY_DENIED", "No route_selector configured")
+            s_route = self.route_selector(protocol, validated_body)
+            s_att = self.retention_policy.get(s_route)
+            if s_att is None or s_att.protocol != protocol:
+                _purge_vault()
+                return self._err(403, "RETENTION_POLICY_DENIED", f"Unknown or mismatched route {s_route!r}")
+            s_acct = self._resolve_route_account(s_route, s_att.account_or_project)
+            if s_acct is None:
+                _purge_vault()
+                return self._err(403, "RETENTION_POLICY_DENIED", "Route credential account binding unavailable")
+            s_ret = self.retention_policy.evaluate(
+                s_route, requested_features=features, now_ms=now_ms_s,
+                account_or_project=s_acct, model=validated_body.get("model"),
+            )
+            if not s_ret.allowed:
+                _purge_vault()
+                return self._err(403, s_ret.error_code or "RETENTION_POLICY_DENIED", s_ret.reason)
+            if active_egress_s is not None and self.route_url_resolver is None:
+                _purge_vault()
+                return self._err(403, "EGRESS_DESTINATION_DENIED", "route_url_resolver required when EgressPolicy active")
+            if self.route_url_resolver is not None:
+                from egress_policy import _parse_and_validate_url
+                scheme_s, host_s, port_s, _path_s = _parse_and_validate_url(self.route_url_resolver(s_route))
+                if active_egress_s is not None and not any(
+                    r.matches_target(host_s, port_s, scheme_s) for r in active_egress_s.rules
+                ):
+                    _purge_vault()
+                    return self._err(403, "EGRESS_DESTINATION_DENIED", f"Streaming target {scheme_s}://{host_s}:{port_s} denied")
+
+            s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
+            if "model" in s_masked:
+                s_masked["model"] = s_att.model
+            if protocol in ("openai", "openai_responses"):
+                s_masked["store"] = False
+
+            s_hooks = self.stream_accounting_hooks
+            s_res_token = None
+            s_dispatched = False
+            if s_hooks is not None:
+                try:
+                    s_res_token = s_hooks["reserve"](s_masked, s_route, identity)
+                except TypeError:
+                    s_res_token = s_hooks["reserve"](0, s_route, identity)
+                if not s_res_token:
+                    _purge_vault()
+                    return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
+                s_hooks["dispatch"](s_res_token, s_route, identity)
+                s_dispatched = True
+            elif self.reserve_attempt_fn is not None:
+                ok_b = self.reserve_attempt_fn(0, s_route, identity) is True
+                if not ok_b:
+                    _purge_vault()
+                    return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
+                s_dispatched = True
+
+            s_bound_auth_live = self._build_disclosure_authorizer(identity) if self.masker is not None else None
+            if self.masker is not None and protocol in ("openai", "anthropic"):
+                s_unmasker: Optional[StructuredStreamUnmasker] = StructuredStreamUnmasker(
+                    self.masker.engine,
+                    vault_trace_id,
+                    protocol,
+                    disclosure_authorizer=s_bound_auth_live,
+                )
+            else:
+                s_unmasker = None
+
+            raw_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
+
+            def _event_gen() -> Iterator[Dict[str, Any]]:
+                try:
+                    for raw_ev in raw_iter:
+                        if s_unmasker is not None:
+                            yield from s_unmasker.process_event(raw_ev)
+                        elif self.masker is not None:
+                            yield _restore_json_values_iterative(
+                                raw_ev,
+                                vault_trace_id,
+                                self.masker.engine,
+                                "text",
+                                s_bound_auth_live,
+                            )
+                        else:
+                            yield raw_ev
+                    if s_unmasker is not None:
+                        s_unmasker.finalize()
+                finally:
+                    close_fn = getattr(raw_iter, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
+            def _finalize(ok: bool, err_code: Optional[str], emitted: List[Dict[str, Any]]) -> None:
+                try:
+                    if s_hooks is not None and s_res_token is not None and s_dispatched:
+                        if ok:
+                            try:
+                                s_hooks["settle"](s_res_token, emitted, s_route)
+                            except TypeError:
+                                s_hooks["settle"](s_res_token, emitted)
+                        else:
+                            s_hooks["mark_unknown_outcome"](s_res_token, err_code or "stream_error")
+                finally:
+                    _purge_vault()
+
+            return (
+                protocol,
+                _event_gen(),
+                {"content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache"},
+                _finalize,
+            )
+        except GatewayValidationError as exc:
+            _purge_vault()
+            return self._err(exc.status, exc.code, exc.message)
+        except Exception as exc:
+            _purge_vault()
+            return self._err(502, "UPSTREAM_ERROR", f"Streaming open failed: {type(exc).__name__}")
 
 
 def _canonical_loopback_ip(host: str) -> Optional[str]:
@@ -1650,6 +1942,66 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_stream_chunked(
+        self,
+        protocol: str,
+        event_iter: Iterator[Dict[str, Any]],
+        headers: Optional[Mapping[str, str]] = None,
+        on_done: Optional[Callable[[bool, Optional[str], List[Dict[str, Any]]], None]] = None,
+    ) -> None:
+        """
+        True incremental HTTP/1.1 `Transfer-Encoding: chunked` SSE streaming writer.
+        Flushes every unmasked event immediately to the client socket (`TTFT` equals
+        upstream first-event latency) and handles client disconnects cleanly.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        if headers:
+            for k, v in _filter_response_headers(headers).items():
+                if k.lower() not in ("content-type", "cache-control", "content-length", "transfer-encoding", "connection"):
+                    self.send_header(k, v)
+        self.end_headers()
+        emitted: List[Dict[str, Any]] = []
+        ok = False
+        err_code: Optional[str] = None
+        try:
+            for ev in event_iter:
+                ev_json = json.dumps(ev, ensure_ascii=True, separators=(",", ":"))
+                if protocol == "anthropic" and isinstance(ev, dict) and isinstance(ev.get("type"), str):
+                    ev_type = ev["type"].replace("\r", "").replace("\n", "")
+                    frame = f"event: {ev_type}\ndata: {ev_json}\n\n".encode("utf-8")
+                else:
+                    frame = f"data: {ev_json}\n\n".encode("utf-8")
+                self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
+                self.wfile.flush()
+                emitted.append(ev)
+            if protocol in ("openai", "openai_responses"):
+                done_frame = b"data: [DONE]\n\n"
+                self.wfile.write(f"{len(done_frame):x}\r\n".encode("ascii") + done_frame + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            ok = True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            err_code = "CLIENT_DISCONNECTED"
+        except Exception:
+            err_code = "STREAM_UPSTREAM_ERROR"
+        finally:
+            close_fn = getattr(event_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            if on_done is not None:
+                try:
+                    on_done(ok, err_code, emitted)
+                except Exception:
+                    pass
+
     def _raw_target(self) -> Optional[str]:
         raw_line = getattr(self, "raw_requestline", None)
         if isinstance(raw_line, (bytes, bytearray)):
@@ -1675,7 +2027,7 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
                 self._send(408, {"error": {"code": "REQUEST_TIMEOUT", "message": "Request deadline exceeded"}})
                 return
             raw_target = self._raw_target()
-            if raw_target is None or "?" in raw_target or "#" in raw_target or ".." in raw_target or "//" in raw_target:
+            if raw_target is None:
                 self._send(403, {"error": {"code": "ENDPOINT_DENIED", "message": "Disallowed request target syntax"}})
                 return
             if getattr(self.headers, "defects", None):
@@ -1691,9 +2043,11 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
                 return
 
             # Reject non-allowlisted endpoints BEFORE any body reading or parsing
-            if (method.upper(), raw_target) not in _ALLOWED_ENDPOINTS:
+            ep_match = _match_endpoint(method, raw_target)
+            if ep_match is None:
                 self._send(403, {"error": {"code": "ENDPOINT_DENIED", "message": f"Endpoint {method.upper()} {raw_target} is not allowlisted"}})
                 return
+            matched_proto, _matched_path = ep_match
 
             if method == "GET":
                 if cl_values:
@@ -1776,6 +2130,33 @@ class _GatewayV2HTTPHandler(BaseHTTPRequestHandler):
                 return
             if type(parsed) is not dict:
                 self._send(400, {"error": {"code": "REQUEST_INVALID", "message": "Request body must be a JSON object"}})
+                return
+
+            # True incremental chunked SSE streaming path for live HTTP clients (TTFT == upstream first chunk!)
+            is_stream_req = (
+                parsed.get("stream") is True
+                or _matched_path.endswith("/converse-stream")
+                or _matched_path.endswith(":streamGenerateContent")
+            )
+            if is_stream_req and dispatcher.stream_transport is not None and hasattr(dispatcher, "open_stream"):
+                stream_res = dispatcher.open_stream(
+                    method,
+                    raw_target,
+                    parsed,
+                    req_headers,
+                    _preauthenticated_identity=preauth_id,
+                    _already_authenticated=preauth_done,
+                )
+                if isinstance(stream_res, GatewayResponse):
+                    self._send(stream_res.status, stream_res.body, stream_res.headers)
+                    return
+                if conn_sock is not None and hasattr(conn_sock, "settimeout"):
+                    try:
+                        conn_sock.settimeout(float(dispatcher.stream_timeout_s))
+                    except Exception:
+                        pass
+                s_proto, s_iter, s_hdrs, s_finalize = stream_res
+                self._send_stream_chunked(s_proto, s_iter, s_hdrs, on_done=s_finalize)
                 return
 
             res = dispatcher.dispatch(
@@ -1861,6 +2242,7 @@ class PrivateGatewayV2Server:
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         request_deadline_s: float = DEFAULT_HANDLER_TIMEOUT_S,
+        allow_non_loopback: bool = False,
     ):
         if type(max_body_bytes) is not int or max_body_bytes < 1:
             raise ValueError("max_body_bytes must be a positive exact int")
@@ -1869,6 +2251,7 @@ class PrivateGatewayV2Server:
         if request_deadline_s <= 0:
             raise ValueError("request_deadline_s must be > 0")
         self.request_deadline_s = float(request_deadline_s)
+        self.allow_non_loopback = bool(allow_non_loopback)
         self._bound_uds_id: Optional[Tuple[int, int]] = None
         self._uds_lock_fd: Optional[int] = None
         if uds_path is not None:
@@ -1886,11 +2269,25 @@ class PrivateGatewayV2Server:
             self.host: Optional[str] = None
             self.port = 0
         else:
-            canon = _canonical_loopback_ip(host or "")
+            raw_host = (host or "").strip()
+            if raw_host.lower() == "localhost":
+                raw_host = "127.0.0.1"
+            canon = _canonical_loopback_ip(raw_host)
             if canon is None:
-                raise ValueError(
-                    f"Refusing non-loopback bind host {host!r}; use numeric '127.0.0.1', '::1', or uds_path"
-                )
+                if not self.allow_non_loopback:
+                    raise ValueError(
+                        f"Refusing non-loopback bind host {host!r}; use numeric '127.0.0.1', '::1', uds_path, "
+                        "or allow_non_loopback=True with require_auth=True"
+                    )
+                if not dispatcher.require_auth or dispatcher.token_validator is None:
+                    raise ValueError(
+                        "Non-loopback container bind refused without require_auth=True and a configured token_validator"
+                    )
+                try:
+                    addr = ipaddress.ip_address(raw_host)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid non-loopback bind IP {host!r}: {exc}") from exc
+                canon = str(addr)
             self.uds_path = None
             self.host = canon
             self.port = int(port)
@@ -2088,14 +2485,16 @@ def parse_sse_byte_stream(
 def make_pinned_sse_stream_transport(
     egress_adapter: PinnedEgressHTTPAdapter,
     route_url_resolver: Callable[[str], str],
-    route_auth_headers_resolver: Optional[Callable[[str], Dict[str, str]]] = None,
+    route_auth_headers_resolver: Optional[Callable[..., Dict[str, str]]] = None,
     *,
     max_events: int = 20_000,
     max_bytes: int = 8 * 1024 * 1024,
 ) -> Callable[[str, str, Dict[str, Any], Dict[str, str]], Iterator[Dict[str, Any]]]:
     """
-    Build a `GatewayV2Dispatcher(stream_transport=...)` backed by `PinnedEgressHTTPAdapter`.
-    Reuses DNS IP pinning, CIDR validation, redirect blocking, and size bounds fail-closed.
+    Build a TRUE incremental `GatewayV2Dispatcher(stream_transport=...)` backed by
+    `PinnedEgressHTTPAdapter.request_stream()` (zero full-response buffering).
+    Automatically decodes OpenAI/Anthropic/Azure/Vertex SSE streams AND AWS Bedrock
+    binary event-stream frames (`converse-stream`).
     """
     def _transport(
         route_id: str,
@@ -2104,35 +2503,74 @@ def make_pinned_sse_stream_transport(
         safe_headers: Dict[str, str],
     ) -> Iterator[Dict[str, Any]]:
         url = route_url_resolver(route_id)
+        body_bytes = json.dumps(masked_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         hdrs = dict(safe_headers)
         hdrs["Content-Type"] = "application/json"
-        hdrs["Accept"] = "text/event-stream"
+        is_bedrock = protocol == "bedrock" or url.endswith("/converse-stream")
+        hdrs["Accept"] = "application/vnd.amazon.eventstream" if is_bedrock else "text/event-stream"
         if route_auth_headers_resolver is not None:
-            auth_hdrs = route_auth_headers_resolver(route_id)
+            try:
+                auth_hdrs = route_auth_headers_resolver(route_id, "POST", url, body_bytes, hdrs)
+            except TypeError:
+                auth_hdrs = route_auth_headers_resolver(route_id)
             if not isinstance(auth_hdrs, Mapping):
                 raise GatewayValidationError(503, "AUTH_HEADER_ERROR", "Invalid route auth headers")
             for k, v in auth_hdrs.items():
                 hdrs[str(k)] = str(v)
-        body_bytes = json.dumps(masked_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        resp = egress_adapter.request(
+
+        meta: Dict[str, Any] = {}
+        raw_stream = egress_adapter.request_stream(
             "POST",
             url,
             headers=hdrs,
             body=body_bytes,
             max_response_bytes=max_bytes,
+            meta_out=meta,
         )
-        if resp.status != 200:
-            raise GatewayValidationError(
-                502,
-                "UPSTREAM_STREAM_ERROR",
-                f"Upstream streaming route {route_id!r} returned HTTP {resp.status}",
-            )
-        return parse_sse_byte_stream(
-            (resp.body,),
-            protocol=protocol,
-            max_events=max_events,
-            max_bytes=max_bytes,
-        )
+        # Prime the response status/headers check incrementally via a thin generator
+        def _iter_events() -> Iterator[Dict[str, Any]]:
+            it = iter(raw_stream)
+            try:
+                try:
+                    first_chunk = next(it)
+                except StopIteration:
+                    first_chunk = b""
+                status = meta.get("status", 200)
+                if status != 200:
+                    raise GatewayValidationError(
+                        502,
+                        "UPSTREAM_STREAM_ERROR",
+                        f"Upstream streaming route {route_id!r} returned HTTP {status}",
+                    )
+                def _chained() -> Iterator[bytes]:
+                    if first_chunk:
+                        yield first_chunk
+                    yield from it
+                if is_bedrock:
+                    try:
+                        from cloud_auth import parse_aws_eventstream_chunks
+                    except ImportError:
+                        from hypergate.cloud_auth import parse_aws_eventstream_chunks
+                    yield from parse_aws_eventstream_chunks(
+                        _chained(), max_events=max_events, max_bytes=max_bytes
+                    )
+                else:
+                    sse_proto = "anthropic" if protocol == "anthropic" else "openai"
+                    yield from parse_sse_byte_stream(
+                        _chained(),
+                        protocol=sse_proto,
+                        max_events=max_events,
+                        max_bytes=max_bytes,
+                    )
+            finally:
+                close_fn = getattr(it, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        return _iter_events()
 
     return _transport
 

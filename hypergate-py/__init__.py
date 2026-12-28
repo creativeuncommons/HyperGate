@@ -72,6 +72,16 @@ from .ast_code_graph import (
     acl_filter_graph_traversal,
     ASTCodeGraph,
 )
+from .cloud_auth import (
+    CloudAuthError,
+    sign_aws_sigv4_headers,
+    encode_aws_eventstream_frame,
+    parse_aws_eventstream_chunks,
+    validate_azure_api_version,
+    build_azure_openai_headers,
+    VertexOAuthTokenProvider,
+    build_provider_auth_headers,
+)
 
 __all__ = [
     "HyperGateClient",
@@ -131,4 +141,12 @@ __all__ = [
     "is_node_authorized",
     "acl_filter_graph_traversal",
     "ASTCodeGraph",
+    "CloudAuthError",
+    "sign_aws_sigv4_headers",
+    "encode_aws_eventstream_frame",
+    "parse_aws_eventstream_chunks",
+    "validate_azure_api_version",
+    "build_azure_openai_headers",
+    "VertexOAuthTokenProvider",
+    "build_provider_auth_headers",
 ]

@@ -17,6 +17,7 @@ Zero third-party runtime dependencies: 100% Python standard library.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -31,8 +32,18 @@ except ImportError:
 _INT64_MAX = (1 << 63) - 1
 _ALLOWED_PROTOCOL_ENDPOINTS = {
     "openai": "/v1/chat/completions",
+    "openai_responses": "/v1/responses",
     "anthropic": "/v1/messages",
 }
+_PROTOCOL_ENDPOINT_PATTERNS = {
+    "azure_openai": re.compile(r"^/openai/deployments/[A-Za-z0-9._-]+/(chat/completions|responses)$"),
+    "bedrock": re.compile(r"^/model/[A-Za-z0-9._:@/-]+/(converse|converse-stream)$"),
+    "vertex": re.compile(
+        r"^/(v1beta1|v1)/projects/[A-Za-z0-9._-]+/locations/[A-Za-z0-9._-]+/"
+        r"(endpoints/openapi/chat/completions|publishers/[A-Za-z0-9._-]+/models/[A-Za-z0-9._-]+:(generateContent|streamGenerateContent))$"
+    ),
+}
+_ALL_SUPPORTED_PROTOCOLS = frozenset(_ALLOWED_PROTOCOL_ENDPOINTS) | frozenset(_PROTOCOL_ENDPOINT_PATTERNS)
 
 
 def _has_cc(s: str) -> bool:
@@ -75,11 +86,16 @@ class RetentionAttestation:
     def __post_init__(self) -> None:
         for fname in ("route_id", "provider", "account_or_project", "endpoint", "model", "region", "owner"):
             _req_str(getattr(self, fname), fname)
-        if type(self.protocol) is not str or self.protocol not in _ALLOWED_PROTOCOL_ENDPOINTS:
-            raise ValueError(f"Unsupported protocol {self.protocol!r}; expected 'openai' or 'anthropic'")
-        expected_ep = _ALLOWED_PROTOCOL_ENDPOINTS[self.protocol]
-        if self.endpoint != expected_ep:
-            raise ValueError(f"Protocol {self.protocol!r} requires endpoint {expected_ep!r}, got {self.endpoint!r}")
+        if type(self.protocol) is not str or self.protocol not in _ALL_SUPPORTED_PROTOCOLS:
+            raise ValueError(f"Unsupported protocol {self.protocol!r}; expected one of {sorted(_ALL_SUPPORTED_PROTOCOLS)}")
+        if self.protocol in _ALLOWED_PROTOCOL_ENDPOINTS:
+            expected_ep = _ALLOWED_PROTOCOL_ENDPOINTS[self.protocol]
+            if self.endpoint != expected_ep:
+                raise ValueError(f"Protocol {self.protocol!r} requires endpoint {expected_ep!r}, got {self.endpoint!r}")
+        else:
+            pat = _PROTOCOL_ENDPOINT_PATTERNS[self.protocol]
+            if not pat.fullmatch(self.endpoint):
+                raise ValueError(f"Protocol {self.protocol!r} endpoint {self.endpoint!r} does not match expected pattern")
         if type(self.verified_at_ms) is not int or type(self.expires_at_ms) is not int:
             raise ValueError("verified_at_ms and expires_at_ms must be exact ints")
         if self.verified_at_ms < 0 or self.expires_at_ms > _INT64_MAX or self.verified_at_ms >= self.expires_at_ms:

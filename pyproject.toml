@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "creativeuncommons-hypergate"
-version = "2.0.0"
+version = "2.1.0"
 authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
 description = "Zero-dependency BM25 tool pruner, micro-dollar budget ledger, egress/retention policy gateway, and experimental AST code graph."
 readme = "README.md"

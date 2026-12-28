@@ -301,7 +301,9 @@ class PostgresBudgetBackend:
         *,
         table_prefix: str = "zs_budget_",
         paramstyle: str = "%s",
+        pool_max_size: int = 32,
     ):
+        import queue as _q
         self.conn_factory = conn_factory
         self.table_prefix = _validate_ident(table_prefix, "table_prefix")
         if paramstyle not in ("%s", "?"):
@@ -309,6 +311,7 @@ class PostgresBudgetBackend:
         self.paramstyle = paramstyle
         self._lock = threading.RLock()
         self._local = threading.local()
+        self._pool: "_q.LifoQueue[Any]" = _q.LifoQueue(maxsize=max(1, int(pool_max_size)))
         self._t_scopes = f"{self.table_prefix}scopes"
         self._t_res = f"{self.table_prefix}reservations"
         self._t_nonces = f"{self.table_prefix}nonces"
@@ -318,17 +321,50 @@ class PostgresBudgetBackend:
     def _p(self, sql: str) -> str:
         return sql.replace("?", self.paramstyle) if self.paramstyle != "?" else sql
 
-    def _get_conn(self) -> Any:
-        conn = getattr(self._local, "conn", None)
+    def _acquire_conn(self) -> Any:
+        import queue as _q
+        conn = None
+        while True:
+            try:
+                cand = self._pool.get_nowait()
+            except _q.Empty:
+                break
+            if getattr(cand, "closed", False):
+                continue
+            conn = cand
+            break
         if conn is None:
             conn = self.conn_factory()
             if getattr(conn, "autocommit", False) is True:
                 conn.autocommit = False
+        return conn
+
+    def _release_conn(self, conn: Any, *, broken: bool = False) -> None:
+        import queue as _q
+        if broken or getattr(conn, "closed", False):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._pool.put_nowait(conn)
+        except _q.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _get_conn(self) -> Any:
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "closed", False):
+            conn = self._acquire_conn()
             self._local.conn = conn
             self._local.tx_depth = 0
         return conn
 
     def close(self) -> None:
+        import queue as _q
         conn = getattr(self._local, "conn", None)
         if conn is not None:
             try:
@@ -337,6 +373,15 @@ class PostgresBudgetBackend:
                 pass
             self._local.conn = None
             self._local.tx_depth = 0
+        while True:
+            try:
+                c = self._pool.get_nowait()
+            except _q.Empty:
+                break
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def init_schema(self) -> None:
         conn = self._get_conn()
@@ -398,25 +443,40 @@ class PostgresBudgetBackend:
         )
         conn.commit()
         cur.close()
+        self._release_conn(conn)
+        self._local.conn = None
+        self._local.tx_depth = 0
 
     @contextlib.contextmanager
     def transaction(self):
-        conn = self._get_conn()
         depth = int(getattr(self._local, "tx_depth", 0))
         sp_name = f"zs_sp_{depth}"
-        cur = conn.cursor()
         if depth == 0:
+            conn = self._acquire_conn()
+            self._local.conn = conn
             self._local.tx_depth = 1
+            cur = conn.cursor()
+            broken = False
             try:
                 yield _PgTxAdapter(cur, self)
                 conn.commit()
             except BaseException:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except Exception:
+                    broken = True
                 raise
             finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
                 self._local.tx_depth = 0
-                cur.close()
+                self._local.conn = None
+                self._release_conn(conn, broken=broken)
         else:
+            conn = self._get_conn()
+            cur = conn.cursor()
             cur.execute(f"SAVEPOINT {sp_name}")
             self._local.tx_depth = depth + 1
             try:
@@ -581,41 +641,43 @@ class BudgetLedgerV2:
     def atomic_tx(self):
         """
         Shared ACID transaction scope with SAVEPOINT nesting on both SQLite and PostgreSQL.
+        Acquires process-wide `self._lock` ONLY for SQLite; PostgreSQL transactions run
+        concurrently across threads via pooled connections + MVCC `SELECT ... FOR UPDATE`.
         """
+        if self._pg_backend is not None:
+            with self._pg_backend.transaction() as tx:
+                yield tx
+            return
         with self._lock:
-            if self._pg_backend is not None:
-                with self._pg_backend.transaction() as tx:
+            assert self._sqlite_conn is not None
+            conn = self._sqlite_conn
+            if self._sqlite_tx_depth == 0:
+                conn.execute("BEGIN IMMEDIATE;")
+                self._sqlite_tx_depth = 1
+                tx = _SQLiteTxAdapter(conn)
+                try:
                     yield tx
+                    conn.execute("COMMIT;")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+                finally:
+                    self._sqlite_tx_depth = 0
             else:
-                assert self._sqlite_conn is not None
-                conn = self._sqlite_conn
-                if self._sqlite_tx_depth == 0:
-                    conn.execute("BEGIN IMMEDIATE;")
-                    self._sqlite_tx_depth = 1
-                    tx = _SQLiteTxAdapter(conn)
-                    try:
-                        yield tx
-                        conn.execute("COMMIT;")
-                    except BaseException:
-                        if conn.in_transaction:
-                            conn.execute("ROLLBACK;")
-                        raise
-                    finally:
-                        self._sqlite_tx_depth = 0
-                else:
-                    sp = f"zs_sp_{self._sqlite_tx_depth}"
-                    conn.execute(f"SAVEPOINT {sp};")
-                    self._sqlite_tx_depth += 1
-                    tx = _SQLiteTxAdapter(conn)
-                    try:
-                        yield tx
-                        conn.execute(f"RELEASE SAVEPOINT {sp};")
-                    except BaseException:
-                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp};")
-                        conn.execute(f"RELEASE SAVEPOINT {sp};")
-                        raise
-                    finally:
-                        self._sqlite_tx_depth -= 1
+                sp = f"zs_sp_{self._sqlite_tx_depth}"
+                conn.execute(f"SAVEPOINT {sp};")
+                self._sqlite_tx_depth += 1
+                tx = _SQLiteTxAdapter(conn)
+                try:
+                    yield tx
+                    conn.execute(f"RELEASE SAVEPOINT {sp};")
+                except BaseException:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp};")
+                    conn.execute(f"RELEASE SAVEPOINT {sp};")
+                    raise
+                finally:
+                    self._sqlite_tx_depth -= 1
 
     def configure_scope(self, scope_type: str, scope_id: str, limit_micro_usd: int, *, reset_breaker: bool = False) -> None:
         st, sid = _validate_scope_key(scope_type, scope_id)

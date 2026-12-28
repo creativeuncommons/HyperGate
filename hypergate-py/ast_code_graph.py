@@ -29,6 +29,7 @@ import collections
 import os
 import posixpath
 import stat
+import sys
 import threading
 import unicodedata
 from dataclasses import dataclass
@@ -236,11 +237,80 @@ class ASTCodeGraph:
         self._snapshot = _GraphSnapshot(nodes={}, edges=())
 
     def _read_py_files_fd_safe(self) -> List[Tuple[str, bytes]]:
-        """Traverses `allowed_root` using `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)`."""
+        """Traverses `allowed_root` using `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)` on POSIX,
+        with symlink-rejecting realpath-confined traversal on Windows."""
+        results: List[Tuple[str, bytes]] = []
+        if sys.platform == "win32":
+            o_bin = getattr(os, "O_BINARY", 0)
+            root_real = os.path.realpath(self.allowed_root)
+            root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+
+            def _walk_win(dir_path: str, rel_prefix: str) -> None:
+                if len(results) >= self.max_files:
+                    return
+                try:
+                    with os.scandir(dir_path) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    return
+                subdirs: List[Tuple[str, str]] = []
+                for ent in entries:
+                    if len(results) >= self.max_files:
+                        return
+                    name = ent.name
+                    if name.startswith(".") or name == "__pycache__":
+                        continue
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        real = os.path.realpath(ent.path)
+                        if not (real == root_real or real.startswith(root_prefix)):
+                            continue
+                        if ent.is_dir(follow_symlinks=False):
+                            subdirs.append((real, name))
+                            continue
+                        if not name.endswith(".py"):
+                            continue
+                        fd = os.open(real, os.O_RDONLY | o_bin)
+                    except OSError:
+                        continue
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > self.max_file_bytes:
+                            continue
+                        chunks: List[bytes] = []
+                        total = 0
+                        while total <= self.max_file_bytes:
+                            chunk = os.read(fd, min(65536, self.max_file_bytes - total + 1))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
+                        if total > self.max_file_bytes:
+                            continue
+                        raw = b"".join(chunks)
+                        if b"\x00" in raw:
+                            continue
+                        rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                        rel = unicodedata.normalize("NFC", rel)
+                        results.append((rel, raw))
+                    except OSError:
+                        continue
+                    finally:
+                        os.close(fd)
+
+                for sub_real, sd in subdirs:
+                    if len(results) >= self.max_files:
+                        return
+                    sub_rel = f"{rel_prefix}/{sd}" if rel_prefix else sd
+                    _walk_win(sub_real, sub_rel)
+
+            _walk_win(root_real, "")
+            return results
+
         o_dir = getattr(os, "O_DIRECTORY", 0)
         o_nofol = getattr(os, "O_NOFOLLOW", 0)
         o_nonblk = getattr(os, "O_NONBLOCK", 0)
-        results: List[Tuple[str, bytes]] = []
 
         root_fd = os.open(self.allowed_root, os.O_RDONLY | o_dir | o_nofol)
         try:

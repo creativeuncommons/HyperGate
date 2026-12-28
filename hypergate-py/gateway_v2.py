@@ -2539,6 +2539,8 @@ class _BoundedThreadingMixin(socketserver.ThreadingMixIn):
 
 if hasattr(socketserver, "UnixStreamServer"):
     class _UnixThreadingHTTPServer(_BoundedThreadingMixin, socketserver.UnixStreamServer):
+        request_queue_size = 128
+
         def finish_request(self, request: Any, client_address: Any) -> None:
             self.RequestHandlerClass(request, ("uds", 0), self)
 else:
@@ -2546,11 +2548,12 @@ else:
 
 
 class _LoopbackIPv4ThreadingHTTPServer(_BoundedThreadingMixin, ThreadingHTTPServer):
-    pass
+    request_queue_size = 128
 
 
 class _LoopbackIPv6ThreadingHTTPServer(_BoundedThreadingMixin, ThreadingHTTPServer):
     address_family = socket.AF_INET6
+    request_queue_size = 128
 
 
 class PrivateGatewayV2Server:

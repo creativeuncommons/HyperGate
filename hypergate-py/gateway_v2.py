@@ -918,10 +918,27 @@ def validate_openai_responses_request(payload: Any) -> Tuple[Dict[str, Any], Fro
                     "SERVER_SIDE_TOOL_FORBIDDEN",
                     f"Only 'function' tools are permitted on Zero-Data-Retention Responses routes (got {tt!r})",
                 )
-            fn_obj = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            if "function" in tool:
+                if set(tool.keys()) & {"name", "description", "parameters", "strict"}:
+                    raise GatewayValidationError(
+                        400,
+                        "REQUEST_INVALID",
+                        "openai_responses tool must not mix 'function' with top-level function fields",
+                    )
+                fn_obj = tool["function"]
+                if type(fn_obj) is not dict or set(fn_obj.keys()) - _OPENAI_TOOL_DEF_FN_KEYS:
+                    raise GatewayValidationError(400, "REQUEST_INVALID", "Malformed openai_responses tool.function definition")
+            else:
+                fn_obj = tool
             tname = fn_obj.get("name")
             if type(tname) is not str or not tname.strip() or _has_cc(tname):
                 raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses function tool requires non-blank string 'name'")
+            if "description" in fn_obj and type(fn_obj["description"]) is not str:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses tool 'description' must be str")
+            if "parameters" in fn_obj and type(fn_obj["parameters"]) is not dict:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses tool 'parameters' must be object")
+            if "strict" in fn_obj and type(fn_obj["strict"]) is not bool:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses tool 'strict' must be bool")
 
     tc = payload.get("tool_choice")
     if tc is not None:
@@ -1812,7 +1829,7 @@ class GatewayV2Dispatcher:
                 return None
 
             # OpenAI / Azure / Anthropic / Responses top-level `tools` & Vertex `functionDeclarations` / `function_declarations`
-            # Evaluate EVERY shape unconditionally (never short-circuit on empty Vertex declaration lists).
+            # Evaluate EVERY shape unconditionally (never short-circuit on empty Vertex declaration lists or nested `function`).
             for tool in (body.get("tools") or []):
                 if not isinstance(tool, dict):
                     continue
@@ -1824,11 +1841,17 @@ class GatewayV2Dispatcher:
                                 err = _eval_tool(fd.get("name"), fd.get("parameters"), "functionDeclaration")
                                 if err is not None:
                                     return err
-                fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-                targs = fn.get("parameters") or fn.get("input_schema") or {}
-                err = _eval_tool(fn.get("name"), targs, "tool")
-                if err is not None:
-                    return err
+                nested_fn = tool.get("function")
+                if isinstance(nested_fn, dict):
+                    n_args = nested_fn.get("parameters") or nested_fn.get("input_schema") or {}
+                    err = _eval_tool(nested_fn.get("name"), n_args, "tool")
+                    if err is not None:
+                        return err
+                if "name" in tool:
+                    t_args = tool.get("parameters") or tool.get("input_schema") or {}
+                    err = _eval_tool(tool.get("name"), t_args, "tool")
+                    if err is not None:
+                        return err
 
             # Bedrock `toolConfig.tools[].toolSpec`
             tc_obj = body.get("toolConfig")
@@ -2769,9 +2792,12 @@ class GatewayV2Dispatcher:
             s_dispatched = False
             if s_hooks is not None:
                 try:
-                    s_res_token = s_hooks["reserve"](s_masked, s_route, identity)
-                except TypeError:
-                    s_res_token = s_hooks["reserve"](0, s_route, identity)
+                    try:
+                        s_res_token = s_hooks["reserve"](s_masked, s_route, identity)
+                    except TypeError:
+                        s_res_token = s_hooks["reserve"](0, s_route, identity)
+                except Exception:
+                    s_res_token = None
                 if not s_res_token:
                     _purge_vault()
                     return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
@@ -2838,7 +2864,7 @@ class GatewayV2Dispatcher:
                 msg_s = str(exc) + (" [accounting_reconcile_failed: reservation retained DISPATCHED]" if acct_err else "")
                 return self._err(status_s, exc.code or "EGRESS_IP_DENIED", msg_s)
             except GatewayValidationError as exc:
-                if 400 <= exc.status < 500:
+                if (400 <= exc.status < 500) or exc.code == "UPSTREAM_AUTH_ERROR":
                     acct_err = _settle_zero_stream()
                 else:
                     acct_err = _mark_stream_unknown(exc.code)
@@ -3664,6 +3690,12 @@ def make_pinned_sse_stream_transport(
                     close_fn()
                 except Exception:
                     pass
+            if status in (401, 403):
+                raise GatewayValidationError(
+                    502,
+                    "UPSTREAM_AUTH_ERROR",
+                    f"Upstream streaming route {route_id!r} returned HTTP {status}",
+                )
             raise GatewayValidationError(
                 status if 400 <= status < 500 else 502,
                 "UPSTREAM_STREAM_ERROR",

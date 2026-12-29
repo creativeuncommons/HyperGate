@@ -1070,6 +1070,12 @@ def validate_vertex_request(
                     "SERVER_SIDE_TOOL_FORBIDDEN",
                     f"Disallowed Vertex hosted/server-side tool key(s): {bad_tkeys}",
                 )
+            if "functionDeclarations" in tool and "function_declarations" in tool:
+                raise GatewayValidationError(
+                    400,
+                    "REQUEST_INVALID",
+                    "Vertex tool entry must not mix camelCase 'functionDeclarations' and snake_case 'function_declarations'",
+                )
 
     for tc_key in ("toolConfig", "tool_config"):
         tcfg = payload.get(tc_key)
@@ -1762,15 +1768,17 @@ class GatewayV2Dispatcher:
             for tool in (body.get("tools") or []):
                 if not isinstance(tool, dict):
                     continue
-                v_decls = tool.get("functionDeclarations")
-                if not isinstance(v_decls, list):
-                    v_decls = tool.get("function_declarations")
-                if isinstance(v_decls, list):
-                    for fd in v_decls:
-                        if isinstance(fd, dict):
-                            err = _eval_tool(fd.get("name"), fd.get("parameters"), "functionDeclaration")
-                            if err is not None:
-                                return err
+                had_v_decl = False
+                for vdk in ("functionDeclarations", "function_declarations"):
+                    v_decls = tool.get(vdk)
+                    if isinstance(v_decls, list):
+                        had_v_decl = True
+                        for fd in v_decls:
+                            if isinstance(fd, dict):
+                                err = _eval_tool(fd.get("name"), fd.get("parameters"), "functionDeclaration")
+                                if err is not None:
+                                    return err
+                if had_v_decl:
                     continue
                 fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
                 targs = fn.get("parameters") or fn.get("input_schema") or {}
@@ -2448,11 +2456,12 @@ class GatewayV2Dispatcher:
                     else:
                         up_res = self.upstream_transport(route_id, protocol, attempt_body, safe_headers)  # type: ignore[misc]
                 except (EgressRedirectError, EgressError) as exc:
-                    if exc.code in _EGRESS_502_CODES:
+                    is_post_send = isinstance(exc, EgressPostFirstByteError)
+                    if is_post_send:
                         _mark_dispatched_unknown(exc.code)
                     else:
                         _settle_zero_no_charge()
-                    status_code = 502 if exc.code in _EGRESS_502_CODES else 403
+                    status_code = 502 if (is_post_send or exc.code in _EGRESS_502_CODES) else 403
                     return self._err(status_code, exc.code, exc.message, attempts=attempts)
                 except Exception as exc:
                     _mark_dispatched_unknown(str(exc)[:160])
@@ -2732,9 +2741,10 @@ class GatewayV2Dispatcher:
             try:
                 raw_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
             except (EgressRedirectError, EgressError) as exc:
+                is_post_send_s = isinstance(exc, EgressPostFirstByteError)
                 if s_hooks is not None and s_res_token is not None:
                     try:
-                        if exc.code in _EGRESS_502_CODES:
+                        if is_post_send_s:
                             s_hooks["dispatch"](s_res_token, s_route, identity)
                             s_hooks["mark_unknown_outcome"](s_res_token, exc.code)
                         else:
@@ -2742,7 +2752,7 @@ class GatewayV2Dispatcher:
                     except Exception:
                         pass
                 _purge_vault()
-                status_s = 502 if exc.code in _EGRESS_502_CODES else 403
+                status_s = 502 if (is_post_send_s or exc.code in _EGRESS_502_CODES) else 403
                 return self._err(status_s, exc.code or "EGRESS_IP_DENIED", str(exc))
             except GatewayValidationError as exc:
                 if s_hooks is not None and s_res_token is not None:

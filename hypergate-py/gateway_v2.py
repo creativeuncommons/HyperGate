@@ -886,35 +886,56 @@ def validate_openai_responses_request(payload: Any) -> Tuple[Dict[str, Any], Fro
             "REQUEST_FIELD_DENIED",
             f"Disallowed openai_responses request field(s): {unknown}",
         )
-    _FORBIDDEN_SERVER_TOOLS = {
-        "web_search",
-        "web_search_preview",
-        "code_interpreter",
-        "file_search",
-        "computer_use_preview",
-        "mcp",
-    }
     tools = payload.get("tools")
-    if isinstance(tools, list):
+    if tools is not None:
+        if type(tools) is not list:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses 'tools' must be a list")
         for tool in tools:
-            if isinstance(tool, dict):
-                tt = str(tool.get("type") or "").strip().lower()
-                if tt in _FORBIDDEN_SERVER_TOOLS:
-                    raise GatewayValidationError(
-                        403,
-                        "SERVER_SIDE_TOOL_FORBIDDEN",
-                        f"Server-side hosted tool {tt!r} is forbidden on Zero-Data-Retention gateway routes",
-                    )
+            if type(tool) is not dict:
+                raise GatewayValidationError(403, "SERVER_SIDE_TOOL_FORBIDDEN", "openai_responses tool entry must be an object")
+            tt = str(tool.get("type") or "").strip().lower()
+            if tt != "function":
+                raise GatewayValidationError(
+                    403,
+                    "SERVER_SIDE_TOOL_FORBIDDEN",
+                    f"Only 'function' tools are permitted on Zero-Data-Retention Responses routes (got {tt!r})",
+                )
+            fn_obj = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            tname = fn_obj.get("name")
+            if type(tname) is not str or not tname.strip() or _has_cc(tname):
+                raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses function tool requires non-blank string 'name'")
+
+    tc = payload.get("tool_choice")
+    if tc is not None:
+        if type(tc) is str:
+            if tc not in ("auto", "none", "required"):
+                raise GatewayValidationError(400, "REQUEST_INVALID", f"Invalid tool_choice string: {tc!r}")
+        elif type(tc) is dict:
+            tct = str(tc.get("type") or "").strip().lower()
+            if tct != "function":
+                raise GatewayValidationError(
+                    403,
+                    "SERVER_SIDE_TOOL_FORBIDDEN",
+                    f"Only 'function' tool_choice is permitted on Responses routes (got {tct!r})",
+                )
+        else:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "tool_choice must be str or object")
 
     def _scan_refs(obj: Any) -> None:
         if isinstance(obj, dict):
             if obj.get("file_id"):
                 raise GatewayValidationError(403, "REMOTE_FILE_FORBIDDEN", "file_id references are forbidden under ZDR")
+            if obj.get("file_data"):
+                raise GatewayValidationError(403, "RAW_MEDIA_FORBIDDEN", "Opaque base64 file_data blobs are forbidden under ZeroLeak PII policy")
             for k in ("image_url", "file_url", "audio_url"):
                 v = obj.get(k)
                 url_val = v.get("url") if isinstance(v, dict) else v
-                if isinstance(url_val, str) and url_val.lower().startswith(("http://", "https://")):
-                    raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", f"Remote {k} fetch forbidden under SSRF/ZDR policy")
+                if isinstance(url_val, str):
+                    norm_u = url_val.strip().lower()
+                    if norm_u.startswith(("http://", "https://", "//", "ftp://", "file://", "gs://", "s3://")):
+                        raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", f"Remote {k} fetch forbidden under SSRF/ZDR policy")
+                    if norm_u.startswith("data:"):
+                        raise GatewayValidationError(403, "RAW_MEDIA_FORBIDDEN", f"Opaque data: URI in {k} forbidden under ZeroLeak PII policy")
             for val in obj.values():
                 _scan_refs(val)
         elif isinstance(obj, list):
@@ -948,6 +969,9 @@ def validate_bedrock_converse_request(payload: Any, norm_path: str) -> Tuple[Dic
         if isinstance(obj, dict):
             if "s3Location" in obj and obj["s3Location"] is not None:
                 raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", "Bedrock s3Location references are forbidden under ZDR/SSRF policy")
+            src = obj.get("source")
+            if isinstance(src, dict) and src.get("bytes") is not None:
+                raise GatewayValidationError(403, "RAW_MEDIA_FORBIDDEN", "Opaque Bedrock source.bytes media blobs are forbidden under ZeroLeak PII policy")
             for val in obj.values():
                 _scan_bedrock(val)
         elif isinstance(obj, list):
@@ -958,6 +982,10 @@ def validate_bedrock_converse_request(payload: Any, norm_path: str) -> Tuple[Dic
     is_stream = payload.get("stream") is True or norm_path.endswith("/converse-stream")
     feats = {"bedrock"} | ({"streaming"} if is_stream else set()) | ({"tools"} if payload.get("toolConfig") else set())
     return _detach_dict(payload), frozenset(feats)
+
+
+_VERTEX_ALLOWED_TOOL_KEYS = frozenset({"functionDeclarations", "function_declarations"})
+_VERTEX_ALLOWED_TOOL_CONFIG_KEYS = frozenset({"functionCallingConfig", "function_calling_config"})
 
 
 def validate_vertex_request(
@@ -995,19 +1023,42 @@ def validate_vertex_request(
             f"Disallowed vertex request field(s): {unknown}",
         )
 
+    tools = payload.get("tools")
+    if tools is not None:
+        if type(tools) is not list:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "vertex 'tools' must be a list")
+        for tool in tools:
+            if type(tool) is not dict:
+                raise GatewayValidationError(403, "SERVER_SIDE_TOOL_FORBIDDEN", "vertex tool entry must be an object")
+            bad_tkeys = sorted(set(tool.keys()) - _VERTEX_ALLOWED_TOOL_KEYS)
+            if bad_tkeys:
+                raise GatewayValidationError(
+                    403,
+                    "SERVER_SIDE_TOOL_FORBIDDEN",
+                    f"Disallowed Vertex hosted/server-side tool key(s): {bad_tkeys}",
+                )
+
+    for tc_key in ("toolConfig", "tool_config"):
+        tcfg = payload.get(tc_key)
+        if tcfg is not None:
+            if type(tcfg) is not dict:
+                raise GatewayValidationError(400, "REQUEST_INVALID", f"vertex '{tc_key}' must be an object")
+            bad_ckeys = sorted(set(tcfg.keys()) - _VERTEX_ALLOWED_TOOL_CONFIG_KEYS)
+            if bad_ckeys:
+                raise GatewayValidationError(
+                    403,
+                    "SERVER_SIDE_TOOL_FORBIDDEN",
+                    f"Disallowed Vertex {tc_key} key(s): {bad_ckeys}",
+                )
+
     def _scan_vertex(obj: Any) -> None:
         if isinstance(obj, dict):
             for fd_key in ("fileData", "file_data"):
-                fd = obj.get(fd_key)
-                if isinstance(fd, dict) and (fd.get("fileUri") is not None or fd.get("file_uri") is not None):
-                    raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", f"Vertex {fd_key}.fileUri references are forbidden under ZDR/SSRF policy")
-            for hk in _VERTEX_FORBIDDEN_HOSTED_TOOLS:
-                if hk in obj and obj[hk] is not None:
-                    raise GatewayValidationError(
-                        403,
-                        "SERVER_SIDE_TOOL_FORBIDDEN",
-                        f"Vertex hosted server tool {hk!r} is forbidden on Zero-Data-Retention gateway routes",
-                    )
+                if fd_key in obj and obj[fd_key] is not None:
+                    raise GatewayValidationError(403, "REMOTE_URL_FORBIDDEN", f"Vertex {fd_key} references are forbidden under ZDR/SSRF policy")
+            for id_key in ("inlineData", "inline_data"):
+                if id_key in obj and obj[id_key] is not None:
+                    raise GatewayValidationError(403, "RAW_MEDIA_FORBIDDEN", f"Opaque Vertex {id_key} base64 blobs are forbidden under ZeroLeak PII policy")
             for val in obj.values():
                 _scan_vertex(val)
         elif isinstance(obj, list):
@@ -1251,11 +1302,72 @@ def _filter_response_headers(headers: Mapping[str, str]) -> Dict[str, str]:
     return out
 
 
+def _restore_tool_args_json_strict(
+    raw_json: str,
+    trace_id: str,
+    engine: Any,
+    auth: Optional[Callable[[str, str, str], bool]],
+) -> str:
+    """Strictly parse JSON tool arguments, unmask values with field_kind='tool_arg', and re-encode safely."""
+    if not raw_json or not raw_json.strip(" \t\r\n"):
+        return raw_json
+    try:
+        parsed = parse_json_strict(raw_json) if parse_json_strict is not None else json.loads(raw_json)
+    except Exception as exc:
+        raise StreamToolJsonError(f"Malformed cloud tool-call JSON arguments: {exc}") from exc
+    if type(parsed) not in (dict, list):
+        raise StreamToolJsonError("Cloud tool-call JSON arguments must decode to object or array")
+    restored = _restore_json_values_iterative(
+        parsed,
+        trace_id,
+        engine,
+        "tool_arg",
+        auth,
+    )
+    return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))
+
+
+def _restore_cloud_response_strict(
+    obj: Any,
+    trace_id: str,
+    engine: Any,
+    auth: Optional[Callable[[str, str, str], bool]],
+) -> Any:
+    """Recursively restore non-streaming cloud/Responses payloads with strict JSON tool_arg encoding."""
+    t = type(obj)
+    if t is str:
+        return _restore_json_values_iterative(obj, trace_id, engine, "text", auth)
+    if t is list:
+        return [_restore_cloud_response_strict(x, trace_id, engine, auth) for x in obj]
+    if t is dict:
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if k == "arguments" and type(v) is str and (obj.get("type") == "function_call" or "name" in obj or "call_id" in obj):
+                out[k] = _restore_tool_args_json_strict(v, trace_id, engine, auth)
+            elif k == "toolUse" and isinstance(v, dict):
+                tu = dict(v)
+                if "input" in tu:
+                    tu["input"] = _restore_json_values_iterative(tu["input"], trace_id, engine, "tool_arg", auth)
+                out[k] = tu
+            elif k == "functionCall" and isinstance(v, dict):
+                fc = dict(v)
+                if "args" in fc:
+                    fc["args"] = _restore_json_values_iterative(fc["args"], trace_id, engine, "tool_arg", auth)
+                out[k] = fc
+            else:
+                out[k] = _restore_cloud_response_strict(v, trace_id, engine, auth)
+        return out
+    return obj
+
+
 class _CloudEventStreamUnmasker:
     """
     Stateful split-chunk surrogate unmasker for `openai_responses`, `bedrock`, and `vertex`
-    streaming SSE / binary event-stream events, backed by `TextDeltaUnmasker`.
+    streaming SSE / binary event-stream events, backed by `TextDeltaUnmasker` and strict
+    buffered JSON `tool_arg` unmasking for streamed tool-call argument deltas.
     """
+
+    _MAX_TOOL_ARG_BYTES = 262_144
 
     def __init__(
         self,
@@ -1270,6 +1382,7 @@ class _CloudEventStreamUnmasker:
         self._protocol = protocol
         self._auth = disclosure_authorizer
         self._unmaskers: Dict[Tuple[Any, ...], TextDeltaUnmasker] = {}
+        self._tool_arg_bufs: Dict[Tuple[Any, ...], bytearray] = {}
 
     def _get_u(self, key: Tuple[Any, ...], field_kind: str = "text") -> TextDeltaUnmasker:
         u = self._unmaskers.get(key)
@@ -1283,6 +1396,20 @@ class _CloudEventStreamUnmasker:
             self._unmaskers[key] = u
         return u
 
+    def _buf_append(self, key: Tuple[Any, ...], frag: str) -> None:
+        buf = self._tool_arg_bufs.setdefault(key, bytearray())
+        raw = frag.encode("utf-8")
+        if len(buf) + len(raw) > self._MAX_TOOL_ARG_BYTES:
+            raise StreamToolJsonError(f"Cloud stream tool argument buffer exceeded {self._MAX_TOOL_ARG_BYTES} bytes")
+        buf.extend(raw)
+
+    def _buf_flush_strict(self, key: Tuple[Any, ...], fallback_str: Optional[str] = None) -> Optional[str]:
+        buf = self._tool_arg_bufs.pop(key, None)
+        raw_s = buf.decode("utf-8") if buf is not None else fallback_str
+        if raw_s is None:
+            return None
+        return _restore_tool_args_json_strict(raw_s, self._trace_id, self._engine, self._auth)
+
     def process_event(self, raw_ev: Any) -> List[Any]:
         if not isinstance(raw_ev, dict):
             return [raw_ev]
@@ -1295,7 +1422,13 @@ class _CloudEventStreamUnmasker:
                 return [ev]
             if ev_type.endswith(".arguments.delta") and isinstance(ev.get("delta"), str):
                 key = ("oa_resp_args", ev.get("output_index", 0), ev.get("item_id", ""))
-                ev["delta"] = self._get_u(key, "json_string").feed_text(ev["delta"])
+                self._buf_append(key, ev["delta"])
+                return []
+            if ev_type.endswith(".arguments.done"):
+                key = ("oa_resp_args", ev.get("output_index", 0), ev.get("item_id", ""))
+                restored = self._buf_flush_strict(key, ev.get("arguments") if isinstance(ev.get("arguments"), str) else None)
+                if restored is not None:
+                    ev["arguments"] = restored
                 return [ev]
         elif self._protocol == "bedrock":
             cbd = ev.get("contentBlockDelta")
@@ -1308,8 +1441,20 @@ class _CloudEventStreamUnmasker:
                         return [ev]
                     tu = delta.get("toolUse")
                     if isinstance(tu, dict) and isinstance(tu.get("input"), str):
-                        tu["input"] = self._get_u(("bedrock_tool", idx), "json_string").feed_text(tu["input"])
-                        return [ev]
+                        self._buf_append(("bedrock_tool", idx), tu["input"])
+                        return []
+            cbs = ev.get("contentBlockStop")
+            if isinstance(cbs, dict):
+                idx = cbs.get("contentBlockIndex", 0)
+                key = ("bedrock_tool", idx)
+                if key in self._tool_arg_bufs:
+                    restored = self._buf_flush_strict(key)
+                    if restored is not None:
+                        return [
+                            {"contentBlockDelta": {"contentBlockIndex": idx, "delta": {"toolUse": {"input": restored}}}},
+                            ev,
+                        ]
+                return [ev]
         elif self._protocol == "vertex":
             cands = ev.get("candidates")
             if isinstance(cands, list):
@@ -1323,15 +1468,24 @@ class _CloudEventStreamUnmasker:
                     if not isinstance(parts, list):
                         continue
                     for pi, part in enumerate(parts):
-                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        if not isinstance(part, dict):
+                            continue
+                        if isinstance(part.get("text"), str):
                             part["text"] = self._get_u(("vertex_text", ci, pi), "text").feed_text(part["text"])
+                        elif isinstance(part.get("functionCall"), dict) and "args" in part["functionCall"]:
+                            part["functionCall"]["args"] = _restore_json_values_iterative(
+                                part["functionCall"]["args"],
+                                self._trace_id,
+                                self._engine,
+                                "tool_arg",
+                                self._auth,
+                            )
                 return [ev]
         return [
-            _restore_json_values_iterative(
+            _restore_cloud_response_strict(
                 ev,
                 self._trace_id,
                 self._engine,
-                "text",
                 self._auth,
             )
         ]
@@ -1345,15 +1499,21 @@ class _CloudEventStreamUnmasker:
             kind = key[0]
             if kind == "oa_resp_text":
                 flushed.append({"type": "response.output_text.delta", "output_index": key[1], "content_index": key[2], "delta": tail})
-            elif kind == "oa_resp_args":
-                flushed.append({"type": "response.function_call_arguments.delta", "output_index": key[1], "item_id": key[2], "delta": tail})
             elif kind == "bedrock_text":
                 flushed.append({"contentBlockDelta": {"contentBlockIndex": key[1], "delta": {"text": tail}}})
-            elif kind == "bedrock_tool":
-                flushed.append({"contentBlockDelta": {"contentBlockIndex": key[1], "delta": {"toolUse": {"input": tail}}}})
             elif kind == "vertex_text":
                 flushed.append({"candidates": [{"index": key[1], "content": {"parts": [{"text": tail}]}}]})
+        for key in list(self._tool_arg_bufs.keys()):
+            restored = self._buf_flush_strict(key)
+            if restored is None:
+                continue
+            kind = key[0]
+            if kind == "oa_resp_args":
+                flushed.append({"type": "response.function_call_arguments.done", "output_index": key[1], "item_id": key[2], "arguments": restored})
+            elif kind == "bedrock_tool":
+                flushed.append({"contentBlockDelta": {"contentBlockIndex": key[1], "delta": {"toolUse": {"input": restored}}}})
         self._unmaskers.clear()
+        self._tool_arg_bufs.clear()
         return flushed
 
 
@@ -1500,9 +1660,16 @@ class GatewayV2Dispatcher:
                     scopes["tenant"] = str(tid)
                 pid = getattr(identity, "principal_id", None)
                 if pid:
-                    scopes["principal"] = str(pid)
+                    scopes["agent"] = str(pid)
             try:
-                ks_dec = self.killswitch_client.check(scopes, is_sensitive_or_mutating=True)
+                try:
+                    ks_dec = self.killswitch_client.check(
+                        scopes,
+                        is_sensitive_or_mutating=True,
+                        required_lease_scopes=("global:all",),
+                    )
+                except TypeError:
+                    ks_dec = self.killswitch_client.check(scopes, is_sensitive_or_mutating=True)
             except Exception as exc:
                 return self._err(503, "KILLSWITCH_CHECK_ERROR", f"Killswitch check failed closed: {type(exc).__name__}")
             if not getattr(ks_dec, "allowed", False):
@@ -1511,6 +1678,14 @@ class GatewayV2Dispatcher:
                     getattr(ks_dec, "error_code", None) or "KILLSWITCH_ACTIVE",
                     getattr(ks_dec, "reason", None) or "Killswitch denied request",
                 )
+        return self._check_guard_controls(identity, validated_body)
+
+    def _check_guard_controls(
+        self,
+        identity: Optional[IdentityContext],
+        body: Dict[str, Any],
+    ) -> Optional[GatewayResponse]:
+        """Evaluate ZeroGuardEngine tool rules (run pre-masking AND post-masking for block_surrogate_egress)."""
         if self.guard_engine is not None:
             sid = str(getattr(identity, "jti", None) or getattr(identity, "principal_id", None) or "gateway")
 
@@ -1534,7 +1709,7 @@ class GatewayV2Dispatcher:
                 return None
 
             # OpenAI / Azure / Anthropic / Responses top-level `tools` & Vertex `functionDeclarations`
-            for tool in (validated_body.get("tools") or []):
+            for tool in (body.get("tools") or []):
                 if not isinstance(tool, dict):
                     continue
                 if isinstance(tool.get("functionDeclarations"), list):
@@ -1551,7 +1726,7 @@ class GatewayV2Dispatcher:
                     return err
 
             # Bedrock `toolConfig.tools[].toolSpec`
-            tc_obj = validated_body.get("toolConfig")
+            tc_obj = body.get("toolConfig")
             if isinstance(tc_obj, dict):
                 for bt in (tc_obj.get("tools") or []):
                     if isinstance(bt, dict) and isinstance(bt.get("toolSpec"), dict):
@@ -1561,7 +1736,7 @@ class GatewayV2Dispatcher:
                             return err
 
             # OpenAI/Azure `messages[].tool_calls`, Anthropic `tool_use`, Bedrock `toolUse`
-            for msg in (validated_body.get("messages") or []):
+            for msg in (body.get("messages") or []):
                 if not isinstance(msg, dict):
                     continue
                 for tc in (msg.get("tool_calls") or []):
@@ -1587,7 +1762,7 @@ class GatewayV2Dispatcher:
                                 return err
 
             # Vertex AI `contents[].parts[].functionCall`
-            for c_item in (validated_body.get("contents") or []):
+            for c_item in (body.get("contents") or []):
                 if not isinstance(c_item, dict):
                     continue
                 for part in (c_item.get("parts") or []):
@@ -1598,7 +1773,7 @@ class GatewayV2Dispatcher:
                             return err
 
             # OpenAI Responses `input[]` items with `type == "function_call"`
-            inp_items = validated_body.get("input")
+            inp_items = body.get("input")
             if isinstance(inp_items, list):
                 for item in inp_items:
                     if isinstance(item, dict) and item.get("type") == "function_call":
@@ -1880,6 +2055,13 @@ class GatewayV2Dispatcher:
                     s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
                 except GatewayValidationError as exc:
                     return self._err(exc.status, exc.code, exc.message)
+                post_mask_err_ds = self._check_guard_controls(identity, s_masked)
+                if post_mask_err_ds is not None:
+                    self._record_audit_event("GATEWAY_REQUEST_DENIED", identity, {
+                        "method": method.upper(), "path": norm_path, "protocol": protocol,
+                        "status": post_mask_err_ds.status, "code": post_mask_err_ds.body.get("error", {}).get("code", ""),
+                    })
+                    return post_mask_err_ds
                 if protocol in ("openai", "openai_responses", "azure_openai", "anthropic") or "model" in s_masked:
                     s_masked["model"] = s_att.model
                 if protocol in ("openai", "openai_responses", "azure_openai"):
@@ -1973,7 +2155,17 @@ class GatewayV2Dispatcher:
                                 return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream byte cap exceeded", attempts=1)
                             out_events.append(ev_item)
                     if s_unmasker is not None:
-                        s_unmasker.finalize()
+                        flushed = s_unmasker.finalize()
+                        if flushed:
+                            for ev_item in flushed:
+                                if len(out_events) >= max_stream_events:
+                                    stream_failed_code = "STREAM_LIMIT_EXCEEDED"
+                                    return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream event count cap exceeded", attempts=1)
+                                stream_bytes += len(json.dumps(ev_item, separators=(",", ":")).encode("utf-8"))
+                                if stream_bytes > max_stream_bytes:
+                                    stream_failed_code = "STREAM_LIMIT_EXCEEDED"
+                                    return self._err(502, "STREAM_LIMIT_EXCEEDED", "Stream byte cap exceeded", attempts=1)
+                                out_events.append(ev_item)
                 except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded):
                     stream_failed_code = "STREAM_VALIDATION_FAILED"
                     return self._err(502, "STREAM_VALIDATION_FAILED", "Upstream stream validation failed", attempts=1)
@@ -2066,6 +2258,13 @@ class GatewayV2Dispatcher:
                 masked_body = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
             except GatewayValidationError as exc:
                 return self._err(exc.status, exc.code, exc.message)
+            post_mask_err = self._check_guard_controls(identity, masked_body)
+            if post_mask_err is not None:
+                self._record_audit_event("GATEWAY_REQUEST_DENIED", identity, {
+                    "method": method.upper(), "path": norm_path, "protocol": protocol,
+                    "status": post_mask_err.status, "code": post_mask_err.body.get("error", {}).get("code", ""),
+                })
+                return post_mask_err
             if protocol == "openai":
                 masked_body["store"] = False
 
@@ -2096,8 +2295,19 @@ class GatewayV2Dispatcher:
                 if not rdec.allowed:
                     last_error = rdec.reason
                     continue
+                # Pre-check EgressPolicy BEFORE reserving budget (matching open_stream)
+                if active_egress is not None and self.route_url_resolver is not None:
+                    try:
+                        from egress_policy import _parse_and_validate_url
+                        r_sch, r_hst, r_prt, _r_pth = _parse_and_validate_url(self.route_url_resolver(route_id))
+                    except Exception:
+                        last_error = f"Invalid route URL for {route_id!r}"
+                        continue
+                    if not any(r.matches_target(r_hst, r_prt, r_sch) for r in active_egress.rules):
+                        return self._err(403, "EGRESS_DESTINATION_DENIED", f"Target {r_sch}://{r_hst}:{r_prt} denied by EgressPolicy", attempts=attempts)
                 req_res_token = None
                 req_hooks = self.request_accounting_hooks
+                req_dispatched = False
                 if req_hooks is not None:
                     try:
                         req_res_token = req_hooks["reserve"](validated_body, route_id, identity)
@@ -2105,14 +2315,6 @@ class GatewayV2Dispatcher:
                         req_res_token = None
                     if not req_res_token:
                         return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for route {route_id!r}", attempts=attempts)
-                    try:
-                        req_hooks["dispatch"](req_res_token, route_id, identity)
-                    except Exception:
-                        try:
-                            req_hooks["release"](req_res_token)
-                        except Exception:
-                            pass
-                        return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for route {route_id!r}", attempts=attempts)
                 elif self.reserve_attempt_fn is not None:
                     try:
                         ok_budget = self.reserve_attempt_fn(attempts, route_id, identity) is True
@@ -2120,6 +2322,32 @@ class GatewayV2Dispatcher:
                         ok_budget = False
                     if not ok_budget:
                         return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for route {route_id!r}", attempts=attempts)
+
+                def _release_or_zero() -> None:
+                    if req_hooks is None or req_res_token is None:
+                        return
+                    try:
+                        if not req_dispatched:
+                            req_hooks["release"](req_res_token)
+                        else:
+                            req_hooks["settle"](req_res_token, {"_zero_cost_settle": True}, route_id)
+                    except Exception:
+                        try:
+                            req_hooks["settle"](req_res_token, {"_zero_cost_settle": True}, route_id)
+                        except Exception:
+                            pass
+
+                def _mark_dispatched_unknown(reason: str) -> None:
+                    nonlocal req_dispatched
+                    if req_hooks is None or req_res_token is None:
+                        return
+                    try:
+                        if not req_dispatched:
+                            req_hooks["dispatch"](req_res_token, route_id, identity)
+                            req_dispatched = True
+                        req_hooks["mark_unknown_outcome"](req_res_token, reason)
+                    except Exception:
+                        pass
 
                 attempt_body = _detach_dict(masked_body)
                 if protocol in ("openai", "openai_responses", "azure_openai", "anthropic") or "model" in attempt_body:
@@ -2135,47 +2363,42 @@ class GatewayV2Dispatcher:
                     else:
                         up_res = self.upstream_transport(route_id, protocol, attempt_body, safe_headers)  # type: ignore[misc]
                 except (EgressRedirectError, EgressError) as exc:
-                    if req_hooks is not None and req_res_token is not None:
-                        try:
-                            if exc.code in _EGRESS_502_CODES:
-                                req_hooks["mark_unknown_outcome"](req_res_token, exc.code)
-                            else:
-                                req_hooks["release"](req_res_token)
-                        except Exception:
-                            pass
+                    if exc.code in _EGRESS_502_CODES:
+                        _mark_dispatched_unknown(exc.code)
+                    else:
+                        _release_or_zero()
                     status_code = 502 if exc.code in _EGRESS_502_CODES else 403
                     return self._err(status_code, exc.code, exc.message, attempts=attempts)
                 except Exception as exc:
-                    if req_hooks is not None and req_res_token is not None:
-                        try:
-                            req_hooks["mark_unknown_outcome"](req_res_token, str(exc)[:160])
-                        except Exception:
-                            pass
+                    _mark_dispatched_unknown(str(exc)[:160])
                     return self._err(502, "UPSTREAM_ERROR", str(exc), attempts=attempts)
 
                 if up_res.error is None and 200 <= up_res.status < 300:
                     if req_hooks is not None and req_res_token is not None:
                         try:
+                            if not req_dispatched:
+                                req_hooks["dispatch"](req_res_token, route_id, identity)
+                                req_dispatched = True
                             req_hooks["settle"](req_res_token, up_res.body or {}, route_id)
                         except Exception:
                             pass
                     resp_body = up_res.body or {}
                     if self.masker is not None:
                         try:
-                            if protocol in ("openai", "anthropic"):
+                            if protocol in ("openai", "anthropic") or (protocol == "azure_openai" and not norm_path.endswith("/responses")):
+                                u_proto = "anthropic" if protocol == "anthropic" else "openai"
                                 unmasker = StructuredStreamUnmasker(
                                     self.masker.engine,
                                     vault_trace_id,
-                                    protocol,
+                                    u_proto,
                                     disclosure_authorizer=bound_authorizer,
                                 )
                                 resp_body = unmasker.unmask_non_streaming_response(resp_body)
                             else:
-                                resp_body = _restore_json_values_iterative(
+                                resp_body = _restore_cloud_response_strict(
                                     resp_body,
                                     vault_trace_id,
                                     self.masker.engine,
-                                    "text",
                                     bound_authorizer,
                                 )
                         except (StreamToolJsonError, StreamProtocolError, ZeroLeakInputLimitExceeded) as exc:
@@ -2197,14 +2420,10 @@ class GatewayV2Dispatcher:
                     )
 
                 last_error = up_res.error or f"Upstream returned HTTP {up_res.status}"
-                if req_hooks is not None and req_res_token is not None:
-                    try:
-                        if up_res.first_byte_received and up_res.status >= 500:
-                            req_hooks["mark_unknown_outcome"](req_res_token, last_error[:160])
-                        else:
-                            req_hooks["release"](req_res_token)
-                    except Exception:
-                        pass
+                if up_res.first_byte_received and up_res.status >= 500:
+                    _mark_dispatched_unknown(last_error[:160])
+                else:
+                    _release_or_zero()
                 if up_res.first_byte_received:
                     return self._err(
                         up_res.status if up_res.status >= 400 else 502,
@@ -2377,6 +2596,14 @@ class GatewayV2Dispatcher:
                     return self._err(403, "EGRESS_DESTINATION_DENIED", f"Streaming target {scheme_s}://{host_s}:{port_s} denied")
 
             s_masked = mask_provider_request(validated_body, protocol, self.masker, vault_trace_id)
+            post_mask_err_os = self._check_guard_controls(identity, s_masked)
+            if post_mask_err_os is not None:
+                self._record_audit_event("GATEWAY_REQUEST_DENIED", identity, {
+                    "method": method.upper(), "path": norm_path, "protocol": protocol,
+                    "status": post_mask_err_os.status, "code": post_mask_err_os.body.get("error", {}).get("code", ""),
+                })
+                _purge_vault()
+                return post_mask_err_os
             if protocol in ("openai", "openai_responses", "azure_openai", "anthropic") or "model" in s_masked:
                 s_masked["model"] = s_att.model
             if protocol in ("openai", "openai_responses", "azure_openai"):
@@ -2452,7 +2679,7 @@ class GatewayV2Dispatcher:
                     return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for {s_route!r}", attempts=0)
 
             s_bound_auth_live = self._build_disclosure_authorizer(identity) if self.masker is not None else None
-            s_unmasker = self._build_stream_unmasker(protocol, vault_trace_id, identity)
+            s_unmasker = self._build_stream_unmasker(protocol, vault_trace_id, identity, norm_path=norm_path)
 
             def _event_gen() -> Iterator[Dict[str, Any]]:
                 try:

@@ -47,6 +47,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -58,6 +59,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+_LOGGER = logging.getLogger("hypergate.gateway_v2")
 
 try:
     from .egress_policy import EgressError, EgressPolicy, EgressPostFirstByteError, EgressRedirectError, PinnedEgressHTTPAdapter
@@ -530,6 +533,8 @@ def validate_openai_chat_request(
     for inf in ("n", "max_tokens", "max_completion_tokens"):
         if inf in body and body[inf] is not None and type(body[inf]) is not int:
             raise GatewayValidationError(400, "REQUEST_INVALID", f"OpenAI '{inf}' must be an exact int")
+    if "n" in body and body["n"] is not None and (body["n"] < 1 or body["n"] > 16):
+        raise GatewayValidationError(400, "REQUEST_INVALID", "OpenAI 'n' must be between 1 and 16")
     if "stream_options" in body and body["stream_options"] is not None:
         so = body["stream_options"]
         if type(so) is not dict or set(so.keys()) - _OPENAI_STREAM_OPT_KEYS:
@@ -794,6 +799,9 @@ _OPENAI_RESPONSES_ALLOWED_FIELDS = frozenset({
     "text", "reasoning", "truncation", "user", "include", "service_tier",
     "top_logprobs", "safety_identifier", "prompt_cache_key",
 })
+_OPENAI_RESPONSES_TOOL_ALLOWED_KEYS = frozenset({
+    "type", "name", "description", "parameters", "strict", "function",
+})
 _BEDROCK_ALLOWED_FIELDS = frozenset({
     "messages", "system", "inferenceConfig", "toolConfig", "guardrailConfig",
     "additionalModelRequestFields", "additionalModelResponseFieldPaths",
@@ -891,6 +899,9 @@ def validate_openai_responses_request(payload: Any) -> Tuple[Dict[str, Any], Fro
             "REQUEST_FIELD_DENIED",
             f"Disallowed openai_responses request field(s): {unknown}",
         )
+    if "max_output_tokens" in payload and payload["max_output_tokens"] is not None:
+        if type(payload["max_output_tokens"]) is not int or payload["max_output_tokens"] < 1:
+            raise GatewayValidationError(400, "REQUEST_INVALID", "openai_responses 'max_output_tokens' must be a positive exact int")
     tools = payload.get("tools")
     if tools is not None:
         if type(tools) is not list:
@@ -898,6 +909,8 @@ def validate_openai_responses_request(payload: Any) -> Tuple[Dict[str, Any], Fro
         for tool in tools:
             if type(tool) is not dict:
                 raise GatewayValidationError(403, "SERVER_SIDE_TOOL_FORBIDDEN", "openai_responses tool entry must be an object")
+            if set(tool.keys()) - _OPENAI_RESPONSES_TOOL_ALLOWED_KEYS:
+                raise GatewayValidationError(400, "REQUEST_INVALID", "Unexpected key in openai_responses tool entry")
             tt = str(tool.get("type") or "").strip().lower()
             if tt != "function":
                 raise GatewayValidationError(
@@ -1055,6 +1068,40 @@ def validate_vertex_request(
             "REQUEST_FIELD_DENIED",
             f"Disallowed vertex request field(s): {unknown}",
         )
+    for camel_k, snake_k in (
+        ("generationConfig", "generation_config"),
+        ("toolConfig", "tool_config"),
+        ("safetySettings", "safety_settings"),
+        ("systemInstruction", "system_instruction"),
+    ):
+        if camel_k in payload and snake_k in payload:
+            raise GatewayValidationError(
+                400,
+                "REQUEST_INVALID",
+                f"Vertex request must not mix camelCase {camel_k!r} and snake_case {snake_k!r}",
+            )
+    for gc_key in ("generationConfig", "generation_config"):
+        gcfg = payload.get(gc_key)
+        if isinstance(gcfg, dict):
+            if "candidateCount" in gcfg and "candidate_count" in gcfg:
+                raise GatewayValidationError(
+                    400,
+                    "REQUEST_INVALID",
+                    f"Vertex {gc_key} must not mix 'candidateCount' and 'candidate_count'",
+                )
+            for c_key in ("candidateCount", "candidate_count"):
+                if c_key in gcfg and gcfg[c_key] is not None:
+                    c_raw = gcfg[c_key]
+                    if type(c_raw) is bool:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"Vertex {gc_key}.{c_key} must be an integer between 1 and 16")
+                    if type(c_raw) is int:
+                        c_val = c_raw
+                    elif type(c_raw) is str and c_raw.isascii() and c_raw.isdigit():
+                        c_val = int(c_raw)
+                    else:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"Vertex {gc_key}.{c_key} must be an integer between 1 and 16")
+                    if c_val < 1 or c_val > 16:
+                        raise GatewayValidationError(400, "REQUEST_INVALID", f"Vertex {gc_key}.{c_key} must be between 1 and 16")
 
     tools = payload.get("tools")
     if tools is not None:
@@ -1765,21 +1812,18 @@ class GatewayV2Dispatcher:
                 return None
 
             # OpenAI / Azure / Anthropic / Responses top-level `tools` & Vertex `functionDeclarations` / `function_declarations`
+            # Evaluate EVERY shape unconditionally (never short-circuit on empty Vertex declaration lists).
             for tool in (body.get("tools") or []):
                 if not isinstance(tool, dict):
                     continue
-                had_v_decl = False
                 for vdk in ("functionDeclarations", "function_declarations"):
                     v_decls = tool.get(vdk)
                     if isinstance(v_decls, list):
-                        had_v_decl = True
                         for fd in v_decls:
                             if isinstance(fd, dict):
                                 err = _eval_tool(fd.get("name"), fd.get("parameters"), "functionDeclaration")
                                 if err is not None:
                                     return err
-                if had_v_decl:
-                    continue
                 fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
                 targs = fn.get("parameters") or fn.get("input_schema") or {}
                 err = _eval_tool(fn.get("name"), targs, "tool")
@@ -2718,8 +2762,8 @@ class GatewayV2Dispatcher:
             if protocol == "bedrock" or (protocol == "vertex" and not _is_vertex_openapi_chat(protocol, norm_path)):
                 s_masked.pop("stream", None)
 
-            # Reserve budget BEFORE upstream handshake, and transition to DISPATCHED ONLY AFTER
-            # egress validation + HTTP 200 handshake succeed so pre-stream failures release cleanly!
+            # Reserve AND persist DISPATCHED durably BEFORE upstream streaming transport
+            # (matching non-streaming dispatch()) so crashes mid-handshake retain spend liability.
             s_hooks = self.stream_accounting_hooks
             s_res_token = None
             s_dispatched = False
@@ -2731,6 +2775,17 @@ class GatewayV2Dispatcher:
                 if not s_res_token:
                     _purge_vault()
                     return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
+                try:
+                    s_hooks["dispatch"](s_res_token, s_route, identity)
+                    s_dispatched = True
+                except Exception as disp_exc:
+                    _LOGGER.warning("open_stream pre-transport dispatch failed for route=%s: %s", s_route, disp_exc)
+                    try:
+                        s_hooks["release"](s_res_token)
+                    except Exception as rel_exc:
+                        _LOGGER.warning("open_stream release after dispatch failure failed for route=%s: %s", s_route, rel_exc)
+                    _purge_vault()
+                    return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for {s_route!r}", attempts=0)
             elif self.reserve_attempt_fn is not None:
                 ok_b = self.reserve_attempt_fn(0, s_route, identity) is True
                 if not ok_b:
@@ -2738,60 +2793,63 @@ class GatewayV2Dispatcher:
                     return self._err(429, "BUDGET_EXCEEDED", f"Budget reservation denied for {s_route!r}", attempts=0)
                 s_dispatched = True
 
+            def _mark_stream_unknown(reason: str) -> Optional[str]:
+                if s_hooks is None or s_res_token is None:
+                    return None
+                try:
+                    s_hooks["mark_unknown_outcome"](s_res_token, reason)
+                    return None
+                except Exception as unk_exc:
+                    _LOGGER.warning(
+                        "open_stream mark_unknown_outcome failed for route=%s reason=%s: %s (reservation retained DISPATCHED)",
+                        s_route, reason, unk_exc,
+                    )
+                    try:
+                        self._record_audit_event("GATEWAY_ACCOUNTING_ERROR", identity, {
+                            "method": method.upper(), "path": norm_path, "protocol": protocol,
+                            "route": s_route, "reason": str(reason)[:120], "error": type(unk_exc).__name__,
+                        })
+                    except Exception:
+                        pass
+                    return f"{type(unk_exc).__name__}"
+
+            def _settle_zero_stream() -> Optional[str]:
+                if s_hooks is None or s_res_token is None:
+                    return None
+                try:
+                    if callable(s_hooks.get("settle_zero")):
+                        s_hooks["settle_zero"](s_res_token, s_route)
+                    elif not s_dispatched:
+                        s_hooks["release"](s_res_token)
+                    else:
+                        s_hooks["settle"](s_res_token, {}, s_route)
+                    return None
+                except Exception as sz_exc:
+                    _LOGGER.warning("open_stream zero-settle failed for route=%s: %s", s_route, sz_exc)
+                    return _mark_stream_unknown("zero_settle_error")
+
             try:
                 raw_iter = iter(self.stream_transport(s_route, protocol, s_masked, safe_headers))
             except (EgressRedirectError, EgressError) as exc:
                 is_post_send_s = isinstance(exc, EgressPostFirstByteError)
-                if s_hooks is not None and s_res_token is not None:
-                    try:
-                        if is_post_send_s:
-                            s_hooks["dispatch"](s_res_token, s_route, identity)
-                            s_hooks["mark_unknown_outcome"](s_res_token, exc.code)
-                        else:
-                            s_hooks["release"](s_res_token)
-                    except Exception:
-                        pass
+                acct_err = _mark_stream_unknown(exc.code) if is_post_send_s else _settle_zero_stream()
                 _purge_vault()
-                status_s = 502 if (is_post_send_s or exc.code in _EGRESS_502_CODES) else 403
-                return self._err(status_s, exc.code or "EGRESS_IP_DENIED", str(exc))
+                status_s = 502 if (is_post_send_s or exc.code in _EGRESS_502_CODES or acct_err) else 403
+                msg_s = str(exc) + (" [accounting_reconcile_failed: reservation retained DISPATCHED]" if acct_err else "")
+                return self._err(status_s, exc.code or "EGRESS_IP_DENIED", msg_s)
             except GatewayValidationError as exc:
-                if s_hooks is not None and s_res_token is not None:
-                    try:
-                        if exc.status in (400, 401, 403, 404, 429):
-                            s_hooks["release"](s_res_token)
-                        else:
-                            s_hooks["dispatch"](s_res_token, s_route, identity)
-                            s_hooks["mark_unknown_outcome"](s_res_token, exc.code)
-                    except Exception:
-                        pass
+                if 400 <= exc.status < 500:
+                    acct_err = _settle_zero_stream()
+                else:
+                    acct_err = _mark_stream_unknown(exc.code)
                 _purge_vault()
-                return self._err(exc.status, exc.code, exc.message)
+                msg_s = exc.message + (" [accounting_reconcile_failed: reservation retained DISPATCHED]" if acct_err else "")
+                return self._err(502 if acct_err else exc.status, exc.code, msg_s)
             except Exception as exc:
-                if s_hooks is not None and s_res_token is not None:
-                    try:
-                        s_hooks["release"](s_res_token)
-                    except Exception:
-                        pass
+                acct_err = _mark_stream_unknown(f"stream_open_error:{type(exc).__name__}")
                 _purge_vault()
-                return self._err(502, "UPSTREAM_ERROR", f"Streaming open failed: {type(exc).__name__}")
-
-            if s_hooks is not None and s_res_token is not None:
-                try:
-                    s_hooks["dispatch"](s_res_token, s_route, identity)
-                    s_dispatched = True
-                except Exception:
-                    try:
-                        s_hooks["release"](s_res_token)
-                    except Exception:
-                        pass
-                    close_fn = getattr(raw_iter, "close", None)
-                    if callable(close_fn):
-                        try:
-                            close_fn()
-                        except Exception:
-                            pass
-                    _purge_vault()
-                    return self._err(429, "BUDGET_DISPATCH_DENIED", f"Budget dispatch denied for {s_route!r}", attempts=0)
+                msg_s = f"Streaming open failed: {type(exc).__name__}" + (" [accounting_reconcile_failed: reservation retained DISPATCHED]" if acct_err else "")
+                return self._err(502, "UPSTREAM_ERROR", msg_s)
 
             s_bound_auth_live = self._build_disclosure_authorizer(identity) if self.masker is not None else None
             s_unmasker = self._build_stream_unmasker(protocol, vault_trace_id, identity, norm_path=norm_path)
@@ -2832,11 +2890,15 @@ class GatewayV2Dispatcher:
                     if s_hooks is not None and s_res_token is not None and s_dispatched:
                         if ok:
                             try:
-                                s_hooks["settle"](s_res_token, emitted, s_route)
-                            except TypeError:
-                                s_hooks["settle"](s_res_token, emitted)
+                                try:
+                                    s_hooks["settle"](s_res_token, emitted, s_route)
+                                except TypeError:
+                                    s_hooks["settle"](s_res_token, emitted)
+                            except Exception as st_exc:
+                                _LOGGER.warning("open_stream settle failed for route=%s: %s", s_route, st_exc)
+                                _mark_stream_unknown("stream_settle_error")
                         else:
-                            s_hooks["mark_unknown_outcome"](s_res_token, err_code or "stream_error")
+                            _mark_stream_unknown(err_code or "stream_error")
                 finally:
                     _purge_vault()
 
@@ -3603,7 +3665,7 @@ def make_pinned_sse_stream_transport(
                 except Exception:
                     pass
             raise GatewayValidationError(
-                429 if status == 429 else 502,
+                status if 400 <= status < 500 else 502,
                 "UPSTREAM_STREAM_ERROR",
                 f"Upstream streaming route {route_id!r} returned HTTP {status}",
             )

@@ -662,6 +662,7 @@ class PinnedEgressHTTPAdapter:
                 raise EgressError("EGRESS_POLICY_CHANGED", "EgressPolicy changed before register")
             self._active_attempts[attempt_id] = attempt
 
+        request_sent = False
         try:
             _assert_policy_current()
             if hasattr(conn, "sock") and getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
@@ -674,6 +675,7 @@ class PinnedEgressHTTPAdapter:
             if body is not None:
                 conn.putheader("Content-Length", str(len(body)))
             _assert_policy_current()
+            request_sent = True
             conn.endheaders(body)
             resp = conn.getresponse()
             attempt.resp = resp
@@ -727,6 +729,10 @@ class PinnedEgressHTTPAdapter:
             if attempt.first_byte_received:
                 raise EgressPostFirstByteError(
                     "EGRESS_POST_FIRST_BYTE", f"Upstream I/O failure after response bytes received: {exc}"
+                ) from exc
+            if request_sent:
+                raise EgressPostFirstByteError(
+                    "EGRESS_POST_SEND_IO", f"Upstream I/O failure after request sent: {exc}"
                 ) from exc
             raise
         finally:
@@ -872,6 +878,7 @@ class PinnedEgressHTTPAdapter:
 
         # Execute connect, send, getresponse, and redirect check EAGERLY so callers receive
         # EgressError / EgressRedirectError / HTTP status BEFORE emitting HTTP 200 OK downstream.
+        request_sent = False
         try:
             _assert_policy_current()
             if hasattr(conn, "sock") and getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
@@ -884,6 +891,7 @@ class PinnedEgressHTTPAdapter:
             if body is not None:
                 conn.putheader("Content-Length", str(len(body)))
             _assert_policy_current()
+            request_sent = True
             conn.endheaders(body)
             resp = conn.getresponse()
             attempt.resp = resp
@@ -898,6 +906,32 @@ class PinnedEgressHTTPAdapter:
                 meta_out["policy_revision"] = snap_rev
             if 300 <= status < 400:
                 raise EgressRedirectError("EGRESS_REDIRECT_DENIED", f"Upstream redirect HTTP {status} blocked")
+        except EgressError:
+            attempt.cancel()
+            with self._lock:
+                self._active_attempts.pop(attempt_id, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            attempt.cancel()
+            with self._lock:
+                self._active_attempts.pop(attempt_id, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if attempt.first_byte_received:
+                raise EgressPostFirstByteError(
+                    "EGRESS_POST_FIRST_BYTE", f"Stream handshake I/O error after response bytes received: {exc}"
+                ) from exc
+            if request_sent:
+                raise EgressPostFirstByteError(
+                    "EGRESS_POST_SEND_IO", f"Stream handshake I/O error after request sent: {exc}"
+                ) from exc
+            raise
         except BaseException:
             attempt.cancel()
             with self._lock:
